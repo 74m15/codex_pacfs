@@ -71,9 +71,11 @@ def adapt_terminal(directory):
     connectDesktop().then(details => {
       if (this.worker !== w) {
         details?.port.close();
+        details?.directPort?.close();
         return;
       }
-      w.postMessage({...init, pacfs: details}, details ? [details.port] : []);
+      const ports = details ? [details.port, details.directPort].filter(Boolean) : [];
+      w.postMessage({...init, pacfs: details}, ports);
     }).catch(error => {
       if (this.worker === w) this.h.onFatal?.(error.message);
     });""")
@@ -84,6 +86,7 @@ def adapt_terminal(directory):
     text = replace_once(worker.read_text(),
                         "import { loadPyodide } from 'https://cdn.jsdelivr.net/pyodide/v314.0.7/full/pyodide.mjs';",
                         'import {mountProjection} from "../../../pacfs/browser/projection.mjs";\n'
+                        'import {Peer} from "../../../pacfs/browser/rpc.mjs";\n'
                         'import {installWheel} from "../../../pacfs/browser/wheel.mjs";')
     text = replace_once(text, "    py = await loadPyodide({", """    const {loadPyodide} = await import(
       m.pacfs?.pyodideURL ?? 'https://cdn.jsdelivr.net/pyodide/v314.0.7/full/pyodide.mjs');
@@ -91,6 +94,7 @@ def adapt_terminal(directory):
     text = replace_once(text, "    const ns = py.toPy({});", """    if (m.pacfs) {
       self.postMessage({type:'status', text:'Connecting /virtual…'});
       await installWheel(py, m.pacfs.wheelURL);
+      if (m.pacfs.directPort) host.pacfs_vfs_peer = new Peer(m.pacfs.directPort);
       const projection = await mountProjection(py, m.pacfs.port, '/virtual');
       self.postMessage({type:'pacfs:projection-mode', mode: projection.mode});
     }
@@ -100,10 +104,12 @@ const host = {
   set_cooperative_interrupt(enabled) {
     const previous = cooperativeInterrupt;
     cooperativeInterrupt = Boolean(enabled);
-    if (!cooperativeInterrupt) {
-      pendingInterrupt = false;
-      if (interruptBuf) interruptBuf[0] = 0;
+    if (interruptBuf && cooperativeInterrupt !== previous) {
+      // Let the benchmark handle Stop at a checkpoint, even while a promise is resolving.
+      interruptBuf[0] = 0;
+      py.setInterruptBuffer(cooperativeInterrupt ? undefined : interruptBuf);
     }
+    if (!cooperativeInterrupt) pendingInterrupt = false;
     return previous;
   },""")
     text = replace_once(text, "      if (api) { try { api.interrupt(); } catch {} }",
@@ -116,10 +122,12 @@ const host = {
         ns, argv, paths = _fresh_ns(p), [p, *args], _file_paths(p)''', '''        script = p
         zipped = p.lower().endswith(".zip")
         if zipped:
-            script = p + "/__main__.py"
             with zipfile.ZipFile(p) as archive:
+                # PyTerm can execute a top-level await entry point in a standard zipapp.
+                entry = "__pyterm__.py" if "__pyterm__.py" in archive.namelist() else "__main__.py"
+                script = p + "/" + entry
                 try:
-                    source = archive.read("__main__.py").decode("utf-8-sig")
+                    source = archive.read(entry).decode("utf-8-sig")
                 except KeyError:
                     raise ValueError(f"{p} does not contain __main__.py") from None
         else:
@@ -194,7 +202,10 @@ def prepare(output, checkout=None):
         wheel = build_wheel(staging)
         benchmark = staging / "vfs-speed.zip"
         with ZipFile(benchmark, "w", compression=ZIP_DEFLATED) as archive:
-            archive.write(HERE / "vfs_speed.py", "__main__.py")
+            archive.write(HERE / "vfs_speed.py", "vfs_speed.py")
+            archive.writestr("__main__.py", "from vfs_speed import main\n\nraise SystemExit(main())\n")
+            archive.writestr("__pyterm__.py",
+                             "from vfs_speed import async_main\n\nraise SystemExit(await async_main())\n")
         shutil.copytree(target, output / "pyterm", dirs_exist_ok=True)
         shutil.copytree(vendor, output / "vendor", dirs_exist_ok=True)
         publish_file(output.parent / wheel.name, wheel.read_bytes())

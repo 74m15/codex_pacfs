@@ -30,12 +30,14 @@ export function connectDesktop() {
       cleanup();
       if (requestId !== nonce || data.error) {
         data.port?.close();
+        data.directPort?.close();
         data.authPort?.close();
         reject(new Error(data.error ?? "Terminal connection replaced"));
         return;
       }
       authPeer = new Peer(data.authPort);
-      resolve({port: data.port, wheelURL: data.wheelURL, pyodideURL: data.pyodideURL});
+      resolve({port: data.port, directPort: data.directPort,
+        wheelURL: data.wheelURL, pyodideURL: data.pyodideURL});
     };
     const cleanup = () => {
       clearTimeout(timer);

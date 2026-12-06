@@ -186,11 +186,15 @@ la cartella temporanea.
 
 ### VFS Speed in PyTerm
 
-La versione Python esegue lo stesso carico sui percorsi proiettati
-`/virtual/work` e `/virtual/documenti`, usando le API standard di Python.
-Il cruscotto VT100 mostra percentuali e medie per ramo in un buffer
-alternativo, poi stampa il riepilogo nel terminale. **Stop** o **Ctrl+C**
-interrompono il test e fanno partire la pulizia.
+La versione Python misura `/work` e `/documenti` tramite l'API VFS
+diretta su MessagePort. `--mode projection` misura gli stessi rami tramite
+le API standard Python su `/virtual/work` e `/virtual/documenti`.
+Entrambe le modalità usano la radice e i permessi dell'export del terminale.
+
+Il cruscotto VT100 usa colori distinti per l'avanzamento totale, i singoli
+rami e lo stato dell'esecuzione. Mostra le medie per ramo e stampa un
+riepilogo al termine. **Stop** o **Ctrl+C** interrompono il test e fanno
+partire la pulizia.
 
 Dopo aver preparato gli asset, scarica lo ZIP nel filesystem del terminale.
 Il percorso è relativo al worker PyTerm e funziona anche se PacOS è servito
@@ -212,7 +216,11 @@ intero positivo con `--iterations` o `-n`.
 
 ```python
 run("/tmp/vfs-speed.zip", "--iterations", "50")
+run("/tmp/vfs-speed.zip", "--mode", "projection", "--iterations", "50")
 ```
+
+Se il terminale usa SharedArrayBuffer in un browser senza JSPI, avvia il
+programma con `await run(...)`.
 
 ## Configurazione del VFS
 

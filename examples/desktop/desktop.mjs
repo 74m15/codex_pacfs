@@ -221,9 +221,10 @@ async function startService() {
 async function release(session) {
   if (!session) return;
   session.auth?.close();
-  session.connection?.port.close();
+  const connections = [session.connection, session.directConnection].filter(Boolean);
+  for (const {port} of connections) port.close();
   await session.client.request("revoke", {name: session.exportName}).catch(() => {});
-  if (session.connection) await session.client.disconnect(session.connection.id).catch(() => {});
+  await Promise.all(connections.map(({id}) => session.client.disconnect(id).catch(() => {})));
 }
 
 async function stopService() {
@@ -683,10 +684,14 @@ addEventListener("message", async ({source, origin, data}) => {
     const connection = await client.connect(exportName);
     session.connection = connection;
     if (!current()) return;
+    const directConnection = await client.connect(exportName);
+    session.directConnection = directConnection;
+    if (!current()) return;
     const sso = new MessageChannel();
     session.auth = auth.accept(sso.port1);
     source.postMessage({type: "pacfs:terminal-ready", requestId, port: connection.port,
-      authPort: sso.port2, wheelURL, pyodideURL}, origin, [connection.port, sso.port2]);
+      directPort: directConnection.port, authPort: sso.port2, wheelURL, pyodideURL}, origin,
+    [connection.port, directConnection.port, sso.port2]);
     view.session = session;
   } catch (error) {
     if (current()) {
