@@ -142,8 +142,8 @@ export class Peer {
     if (message.error) throw new FsError(message.error.data?.kind ?? "RPCError", message.error.message);
     return message.result;
   }
-  async *readChunks(path) {
-    const {transfer_id} = await this.call("open_read", {path});
+  async *readChunks(path, {entry_ids} = {}) {
+    const {transfer_id} = await this.call("open_read", {path, entry_ids});
     let offset = 0;
     try {
       while (true) {

@@ -1,6 +1,7 @@
+from collections import Counter
 from urllib.parse import unquote
 
-from ..paths import segments
+from ..paths import entry_options, segments
 
 
 def _name(raw):
@@ -22,12 +23,24 @@ class DriveBackend:
         return {"name": _name(item["name"]), "kind": "directory" if directory else "file",
                 "size": None if directory or size is None else int(size), "version": None}
 
-    async def _resolve(self, parts):
+    async def _resolve(self, parts, entry_ids=()):
+        entry_options(entry_ids, len(parts))
         item = await self.client.get_metadata(self.root_id)
-        for component in parts:
+        offset = len(parts) - len(entry_ids)
+        for index, component in enumerate(parts):
             if not self.client._is_folder(item):
                 raise NotADirectoryError(item["name"])
-            item = await self.client._child(item["id"], unquote(component))
+            name = unquote(component)
+            parent_id = item["id"]
+            if index < offset:
+                item = await self.client._child(parent_id, name)
+            else:
+                entry_id = entry_ids[index - offset]
+                item = None
+                async for child in self.client.list_children(parent_id):
+                    if child["id"] == entry_id and self.client._same_name(child["name"], name):
+                        item = child
+                        break
             if item is None:
                 raise FileNotFoundError(component)
         return item
@@ -44,17 +57,24 @@ class DriveBackend:
             raise ValueError(path)
         return item["id"], name
 
-    async def stat(self, path):
-        return self._entry(await self._resolve(segments(path)))
+    async def stat(self, path, *, entry_ids=()):
+        return self._entry(await self._resolve(segments(path), entry_ids))
 
-    async def list(self, path):
-        item = await self._resolve(segments(path))
+    async def list(self, path, *, entry_ids=()):
+        item = await self._resolve(segments(path), entry_ids)
         if not self.client._is_folder(item):
             raise NotADirectoryError(path)
-        return [self._entry(child) async for child in self.client.list_children(item["id"])]
+        children = [(self._entry(child), child["id"])
+                    async for child in self.client.list_children(item["id"])]
+        names = Counter(entry["name"] for entry, _ in children)
+        for entry, entry_id in children:
+            # Descendants extend the ID suffix of an already disambiguated directory.
+            if entry_ids or names[entry["name"]] > 1:
+                entry["entry_id"] = entry_id
+        return [entry for entry, _ in children]
 
-    async def read(self, path):
-        item = await self._resolve(segments(path))
+    async def read(self, path, *, entry_ids=()):
+        item = await self._resolve(segments(path), entry_ids)
         if self.client._is_folder(item):
             raise IsADirectoryError(path)
         return await self.client.read_file(item["id"])

@@ -5,7 +5,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from uuid import uuid4
 
-from ..paths import absolute, segments, within
+from ..paths import absolute, entry_options, segments, within
 from ..rpc import Server
 from ..streams import iter_backend
 from ..vfs import VFS
@@ -29,14 +29,14 @@ class Export:
             raise PermissionError(path)
         return absolute(self.root + relative)
 
-    async def stat(self, path):
-        return await self.vfs.stat(self._path(path))
+    async def stat(self, path, *, entry_ids=()):
+        return await self.vfs.stat(self._path(path), **entry_options(entry_ids, len(segments(path))))
 
     async def stat_metadata(self, path):
         return await self.vfs.stat_metadata(self._path(path))
 
-    async def list(self, path):
-        return await self.vfs.list(self._path(path))
+    async def list(self, path, *, entry_ids=()):
+        return await self.vfs.list(self._path(path), **entry_options(entry_ids, len(segments(path))))
 
     async def list_metadata(self, path):
         return await self.vfs.list_metadata(self._path(path))
@@ -60,8 +60,9 @@ class Export:
     async def open_reader(self, path):
         return await self.vfs.open_reader(self._path(path))
 
-    def iter_read(self, path, *, chunk_size=FILE_BLOCK):
-        return iter_backend(self.vfs, self._path(path), chunk_size)
+    def iter_read(self, path, *, chunk_size=FILE_BLOCK, entry_ids=()):
+        options = entry_options(entry_ids, len(segments(path)))
+        return iter_backend(self.vfs, self._path(path), chunk_size, **options)
 
     async def write_chunks(self, path, chunks, *, version=None, create_only=False):
         return await self.vfs.write_chunks(self._path(path, write=True), chunks,

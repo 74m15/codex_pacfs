@@ -8,6 +8,7 @@ from uuid import uuid4
 import asyncio
 
 from ..backends import ConflictError
+from ..paths import entry_options, segments
 from ..streams import iter_backend, source_chunks, write_backend
 
 
@@ -70,9 +71,10 @@ class Transfers:
         entry.touched = monotonic()
         return entry
 
-    async def open_read(self, path):
+    async def open_read(self, path, *, entry_ids=()):
+        options = entry_options(entry_ids, len(segments(path))) if entry_ids else {}
         key = uuid4().hex
-        await self._allocate(key, _Session("read", iter_backend(self.backend, path, self.chunk_size)))
+        await self._allocate(key, _Session("read", iter_backend(self.backend, path, self.chunk_size, **options)))
         return {"transfer_id": key, "chunk_size": self.chunk_size}
 
     async def open_write(self, path, *, transfer_id=None, version=None, create_only=False):

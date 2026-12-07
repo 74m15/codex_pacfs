@@ -1,14 +1,18 @@
 import asyncio
 import tempfile
 import unittest
+from base64 import b64decode
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pacfs import MountError, VFS
 from pacfs.backends import ConflictError
 from pacfs.backends.drive import DriveBackend
 from pacfs.backends.local import LocalBackend
 from pacfs.drive import FOLDER_MIME_TYPE, GoogleDrive, OneDrive, Response
+from pacfs.drive._navigation import AmbiguousPathError
 from pacfs.rpc import RemoteBackend, Server
+from pacfs.service import Connection, Export
 from pacfs.workspace import Workspace
 from test_clients import ScriptedTransport, params, reply
 
@@ -103,6 +107,46 @@ class VFSTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("'google-folder' in parents", params(google.calls[1])["q"][0])
         self.assertEqual((await fs.write("/microsoft/file.txt", b"xyz"))["size"], 3)
         self.assertIn("/items/one-folder:/file.txt:/content", one.calls[-1][1])
+
+    async def test_drive_entry_identifiers_disambiguate_chunked_reads_inside_an_export(self):
+        root = {"id": "root-id", "name": "Drive", "mimeType": FOLDER_MIME_TYPE}
+        albums = [{"id": name, "name": "Album", "mimeType": FOLDER_MIME_TYPE}
+                  for name in ("first", "second")]
+        files = {"first": [{"id": "red", "name": "photo.bin", "size": 3}],
+                 "second": [{"id": "blu", "name": "photo.bin", "size": 3}],
+                 "root-id": albums}
+
+        async def google(method, url, headers, body):
+            route = urlsplit(url).path.rsplit("/", 1)[-1]
+            if route == "root":
+                return reply(root)
+            if route == "files":
+                query = params((method, url))["q"][0]
+                parent = query.split("'")[1]
+                return reply({"files": files[parent]})
+            return Response(200, route.encode())
+
+        fs = VFS()
+        fs.mount("/google", GoogleDrive(lambda _: "token", transport=google))
+        with self.assertRaises(AmbiguousPathError):
+            await fs.stat("/google/Album")
+
+        connection = Connection(Export(fs, "/google", read_only=True))
+        self.addAsyncCleanup(connection.close)
+        remote = RemoteBackend(connection.rpc)
+        self.assertEqual([item["entry_id"] for item in await remote.list("/")], ["first", "second"])
+        entries = await remote._call("list", path="/Album", entry_ids=["second"])
+        self.assertEqual(entries[0]["entry_id"], "blu")
+        path = "/Album/photo.bin"
+        selected = {"path": path, "entry_ids": ["second", "blu"]}
+        self.assertEqual((await remote._call("stat", **selected))["size"], 3)
+        transfer = await remote._call("open_read", **selected)
+        result = await remote._call("read_chunk", transfer_id=transfer["transfer_id"], offset=0)
+        self.assertEqual(b64decode(result["data_b64"]), b"blu")
+        with self.assertRaises(FileNotFoundError):
+            await remote._call("stat", path=path, entry_ids=["first", "blu"])
+        with self.assertRaises(PermissionError):
+            await remote._call("stat", path="/", entry_ids=["second"])
 
     async def test_local_reads_external_changes_and_rejects_symlink(self):
         local = self.backend("local")

@@ -71,22 +71,35 @@ const addCounts = (a, b) => ({
   dirs: a.dirs + b.dirs, files: a.files + b.files, bytes: a.bytes + b.bytes, unknown: a.unknown + b.unknown,
 });
 
+function targetNames(entries) {
+  // Keep original names available even if a duplicate appeared earlier in the listing.
+  const reserved = new Set(entries.map(entry => entry.name));
+  const counters = new Map();
+  return entries.map(entry => {
+    let number = counters.get(entry.name);
+    let targetName = entry.name;
+    if (number) {
+      do {
+        targetName = suggestedName(entry.name, number++, entry.kind === "directory");
+      } while (reserved.has(targetName));
+      reserved.add(targetName);
+    }
+    counters.set(entry.name, number ?? 1);
+    return {...entry, targetName};
+  });
+}
+
 async function listTree(peer, source, signal, report) {
   const items = [];
   const stack = [];
-  async function visit(path, relative, item) {
+  async function visit(path, item) {
     signal.throwIfAborted();
     report({current: path});
-    const entries = await peer.call("list", {path});
-    const names = new Set();
-    for (const {name} of entries) {
-      if (names.has(name)) throw new Error("Nomi duplicati nella cartella sorgente " + path);
-      names.add(name);
-    }
-    stack.push({path, relative, item, entries, next: 0});
+    const entries = await peer.call("list", {path, entry_ids: item?.entryIds});
+    stack.push({path, item, entries: targetNames(entries), next: 0});
   }
 
-  await visit(source, "", null);
+  await visit(source, null);
   while (stack.length) {
     signal.throwIfAborted();
     const frame = stack.at(-1);
@@ -95,25 +108,28 @@ async function listTree(peer, source, signal, report) {
       stack.pop();
       continue;
     }
-    const {name, kind, size, version} = frame.entries[frame.next++];
+    const {name, targetName, kind, size, version, entry_id} = frame.entries[frame.next++];
     const path = childPath(frame.path, name);
     if (within(path, moveDirectory)) continue;
     if (kind !== "directory" && kind !== "file") throw new Error("Tipo non supportato: " + path);
     if (kind === "file" && size != null && (!Number.isSafeInteger(size) || size < 0)) {
       throw new Error("Dimensione non valida: " + path);
     }
-    const relative = childPath(frame.relative || "/", name);
+    const relative = childPath(frame.item?.relative ?? "/", targetName);
     const item = {relative, kind, size: size ?? null, version: version ?? null};
+    const sourceRelative = path.slice(source === "/" ? 0 : source.length);
+    if (sourceRelative !== relative) item.sourceRelative = sourceRelative;
+    if (entry_id != null) item.entryIds = [...(frame.item?.entryIds ?? []), entry_id];
     items.push(item);
-    if (kind === "directory") await visit(path, relative, item);
+    if (kind === "directory") await visit(path, item);
   }
   return items;
 }
 
-async function* fileBlocks(peer, path, signal) {
+async function* fileBlocks(peer, path, signal, options) {
   let buffer = new Uint8Array(blockSize);
   let length = 0;
-  for await (const chunk of peer.readChunks(path)) {
+  for await (const chunk of peer.readChunks(path, options)) {
     signal.throwIfAborted();
     for (let offset = 0; offset < chunk.length;) {
       const used = Math.min(chunk.length - offset, buffer.length - length);
@@ -202,6 +218,13 @@ function validateInventory(items, job) {
         (item.kind === "directory" && (!Number.isSafeInteger(item.end) || item.end <= index || item.end > items.length))) {
       throw new Error("Elemento non valido nell’inventario FSmove.");
     }
+    const source = item.sourceRelative ?? item.relative;
+    if (source === "/" || movePath(source) !== source || within(under(job.source, source), moveDirectory) ||
+        (item.entryIds != null && (!Array.isArray(item.entryIds) ||
+          item.entryIds.length > source.split("/").length - 1 ||
+          item.entryIds.some(id => typeof id !== "string" || !id)))) {
+      throw new Error("Riferimento alla sorgente non valido nell’inventario FSmove.");
+    }
     checkTarget(under(job.destination, item.relative), job);
   }
   return items;
@@ -288,7 +311,8 @@ export class FSmove {
   }
 
   async copyFile(source, target, item, existing, signal, reportBytes) {
-    const before = await this.peer.call("stat", {path: source});
+    const options = {entry_ids: item.entryIds};
+    const before = await this.peer.call("stat", {path: source, ...options});
     if (before.kind !== "file" || (item.version != null && before.version !== item.version) ||
         (item.size != null && before.size !== item.size)) throw new Error("La sorgente è cambiata: " + source);
     const transfer_id = crypto.randomUUID();
@@ -299,7 +323,7 @@ export class FSmove {
       const {chunk_size} = await this.peer.call("open_write", {path: target, transfer_id,
         create_only: !existing, version: existing?.version});
       if (!Number.isSafeInteger(chunk_size) || chunk_size < 1) throw new Error("Blocco di scrittura non valido.");
-      for await (const block of fileBlocks(this.peer, source, signal)) {
+      for await (const block of fileBlocks(this.peer, source, signal, options)) {
         hashes.push(await crypto.subtle.digest("SHA-256", block));
         for (let offset = 0; offset < block.length; offset += chunk_size) {
           signal.throwIfAborted();
@@ -311,7 +335,7 @@ export class FSmove {
         }
       }
       signal.throwIfAborted();
-      const after = await this.peer.call("stat", {path: source});
+      const after = await this.peer.call("stat", {path: source, ...options});
       if (after.kind !== "file" || before.version !== after.version ||
           (before.size != null && before.size !== size) || (after.size != null && after.size !== size)) {
         throw new Error("La sorgente è cambiata durante la lettura: " + source);
@@ -364,7 +388,7 @@ export class FSmove {
       const index = this.job.next;
       const item = items[index];
       const directory = item.kind === "directory";
-      const source = under(job.source, item.relative);
+      const source = under(job.source, item.sourceRelative ?? item.relative);
       let target = this.targetFor(item);
       const progress = (bytes = 0) => report({phase: "copy", job: this.job, entries: items.length,
         current: source, bytes, size: item.size});

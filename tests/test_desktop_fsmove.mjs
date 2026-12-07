@@ -123,6 +123,60 @@ test("copy merges folders and offers safe choices for file and folder name confl
   assert.equal([...f.entries].filter(([path]) => path.startsWith(moveDirectory + "/")).length, 0);
 });
 
+test("duplicate source names are numbered without mixing their files or requesting a decision", async () => {
+  const f = fixture();
+  const call = f.peer.call;
+  const file = (name, entry_id) => ({name, kind: "file", size: 3, version: null, entry_id});
+  const dir = (name, entry_id) => ({name, kind: "directory", entry_id});
+  const root = [file("foto.jpg", "foto-a"), file("foto.jpg", "foto-b"), file("foto (1).jpg"),
+    file("foto.jpg", "foto-c"), file("foto.jpg", "foto-d"), dir("Album", "album-a"), dir("Album", "album-b")];
+  const identities = new Map([
+    ["foto-a", "one"], ["foto-b", "two"], ["foto-c", "tri"], ["foto-d", "qua"],
+    ["album-a/doc-a", "red"], ["album-b/doc-b", "blu"],
+  ]);
+  f.file(source + "/foto (1).jpg", "old");
+  f.peer.call = (method, args) => {
+    if (method === "list" && args.path === source) return root;
+    if (method === "list" && args.path === source + "/Album") {
+      assert.equal(args.entry_ids.length, 1);
+      return [file("doc", args.entry_ids[0] === "album-a" ? "doc-a" : "doc-b")];
+    }
+    if (method === "stat" && args.entry_ids) {
+      assert.ok(identities.has(args.entry_ids.join("/")));
+      return file("data");
+    }
+    return call(method, args);
+  };
+  const readChunks = f.peer.readChunks;
+  f.peer.readChunks = async function* (path, {entry_ids} = {}) {
+    if (entry_ids) {
+      const content = identities.get(entry_ids.join("/"));
+      assert.ok(content, path);
+      yield encode(content);
+    } else {
+      yield* readChunks(path);
+    }
+  };
+
+  const first = f.newCopy();
+  await first.create(source, destination);
+  const controller = new AbortController();
+  f.peer.onWrite = transfer => {
+    if (transfer.path.endsWith("foto (2).jpg")) controller.abort();
+  };
+  await assert.rejects(first.run(controller.signal, unexpectedConflict), {name: "AbortError"});
+  const copy = f.newCopy();
+  await copy.load();
+  delete f.peer.onWrite;
+  const result = await copy.run(signal(), unexpectedConflict);
+  assert.equal(result.done.files, 7);
+  assert.equal(result.done.dirs, 2);
+  for (const [path, content] of [["foto.jpg", "one"], ["foto (1).jpg", "old"], ["foto (2).jpg", "two"],
+    ["foto (3).jpg", "tri"], ["foto (4).jpg", "qua"], ["Album/doc", "red"], ["Album (1)/doc", "blu"]]) {
+    assert.equal(decode(f.entries.get(destination + "/" + path).data), content);
+  }
+});
+
 test("pause discards staged blocks and a new instance resumes at the saved file", async () => {
   const f = fixture();
   f.file(source + "/first", "done");

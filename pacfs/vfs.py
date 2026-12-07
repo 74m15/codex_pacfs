@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from .backends import BACKEND_METHODS, Backend
 from .backends.drive import DriveBackend
 from .drive import GoogleDrive, OneDrive
-from .paths import absolute, segments, within
+from .paths import absolute, entry_options, segments, within
 from .streams import (
     CHUNK_SIZE, TransferProgress, iter_backend, source_chunks, store_chunks,
     tracked_chunks, validate_chunk_size, write_backend,
@@ -85,38 +85,45 @@ class VFS:
             raise PermissionError(path)
         return mount, real
 
-    async def stat(self, path):
-        return await self._stat(path, versioned=True)
+    @staticmethod
+    def _entry_options(mount, real, entry_ids):
+        options = entry_options(entry_ids, len(segments(real)) - len(mount.root))
+        if options and not isinstance(mount.backend, DriveBackend):
+            raise NotImplementedError("This mount does not use Drive entry identifiers")
+        return options
+
+    async def stat(self, path, *, entry_ids=()):
+        return await self._stat(path, versioned=True, entry_ids=entry_ids)
 
     async def stat_metadata(self, path):
         """Read metadata without computing a version if supported by the backend."""
         return await self._stat(path, versioned=False)
 
-    async def _stat(self, path, *, versioned):
+    async def _stat(self, path, *, versioned, entry_ids=()):
         parts = segments(path)
-        if not parts or self._virtual_children(parts):
+        if not entry_ids and (not parts or self._virtual_children(parts)):
             return self._directory(parts[-1] if parts else "")
         mount, real = self._resolve(parts)
         stat = mount.backend.stat if versioned else getattr(mount.backend, "stat_metadata", mount.backend.stat)
-        result = await stat(real)
+        result = await stat(real, **self._entry_options(mount, real, entry_ids))
         return {**result, "name": parts[-1]}
 
-    async def list(self, path):
-        return await self._list(path, versioned=True)
+    async def list(self, path, *, entry_ids=()):
+        return await self._list(path, versioned=True, entry_ids=entry_ids)
 
     async def list_metadata(self, path):
         """List entries without computing versions if supported by the backend."""
         return await self._list(path, versioned=False)
 
-    async def _list(self, path, *, versioned):
+    async def _list(self, path, *, versioned, entry_ids=()):
         parts = segments(path)
         children = self._virtual_children(parts)
         try:
             mount, real = self._resolve(parts)
             listdir = mount.backend.list if versioned else getattr(mount.backend, "list_metadata", mount.backend.list)
-            entries = await listdir(real)
+            entries = await listdir(real, **self._entry_options(mount, real, entry_ids))
         except (FileNotFoundError, NotADirectoryError):
-            if not children and parts:
+            if entry_ids or (not children and parts):
                 raise
             entries = []
         return [item for item in entries if item["name"] not in children] + [
@@ -139,12 +146,13 @@ class VFS:
         open_reader = getattr(mount.backend, "open_reader", None)
         return await open_reader(real) if open_reader is not None else None
 
-    async def iter_read(self, path, *, chunk_size=CHUNK_SIZE):
+    async def iter_read(self, path, *, chunk_size=CHUNK_SIZE, entry_ids=()):
         parts = segments(path)
         if not parts or self._virtual_children(parts):
             raise IsADirectoryError(path)
         mount, real = self._resolve(parts)
-        async with aclosing(iter_backend(mount.backend, real, chunk_size)) as chunks:
+        options = self._entry_options(mount, real, entry_ids)
+        async with aclosing(iter_backend(mount.backend, real, chunk_size, **options)) as chunks:
             async for chunk in chunks:
                 yield chunk
 

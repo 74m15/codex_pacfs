@@ -75,14 +75,14 @@ async def store_chunks(chunks, destination):
     return written
 
 
-async def iter_backend(backend, path, chunk_size=CHUNK_SIZE):
+async def iter_backend(backend, path, chunk_size=CHUNK_SIZE, **options):
     validate_chunk_size(chunk_size)
     if hasattr(backend, "iter_read"):
-        async with aclosing(backend.iter_read(path, chunk_size=chunk_size)) as chunks:
+        async with aclosing(backend.iter_read(path, chunk_size=chunk_size, **options)) as chunks:
             async for chunk in chunks:
                 yield chunk
     else:
-        data = await backend.read(path)
+        data = await backend.read(path, **options)
         for offset in range(0, len(data), chunk_size):
             yield data[offset:offset + chunk_size]
 

@@ -237,6 +237,10 @@ fuori dalla sorgente.
 `/documenti/FSmove` e avvia la copia a blocchi. Il cruscotto mostra
 l'elemento corrente, l'avanzamento e i conteggi di cartelle, file e dati
 copiati, mancanti o saltati. Lo stato viene aggiornato dopo ogni elemento.
+Se più elementi nella stessa cartella sorgente hanno lo stesso nome, il
+primo lo conserva e gli altri ricevono un progressivo, per esempio
+`foto (1).jpg`, `foto (2).jpg` o `Album (1)`. Il progressivo evita i
+nomi già occupati nella stessa cartella sorgente.
 Quando una cartella esiste già a destinazione, FSmove ne riusa il
 contenuto come destinazione per i suoi figli. Per gli altri conflitti
 puoi scegliere **Salta**, **Rinomina copia** o **Sovrascrivi**. La
