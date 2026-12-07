@@ -7,6 +7,7 @@ const inventoryPath = id => childPath(moveDirectory, ".pacfs-inventory-" + id + 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const blockSize = 1024 * 1024;
+const inventoryBatchSize = 15;
 const under = (root, relative) => (root === "/" ? "" : root) + relative;
 
 export function within(path, root) {
@@ -54,17 +55,20 @@ async function removeIfPresent(peer, path) {
 }
 
 const emptyCounts = () => ({dirs: 0, files: 0, bytes: 0, unknown: 0});
+const emptyTiming = () => ({scan: 0, copy: 0});
+
+function countItem(counts, item) {
+  if (item.kind === "directory") counts.dirs++;
+  else {
+    counts.files++;
+    counts.bytes += item.size ?? 0;
+    counts.unknown += Number(item.size == null);
+  }
+}
+
 function count(items, start = 0, end = items.length) {
   const result = emptyCounts();
-  for (let index = start; index < end; index++) {
-    const item = items[index];
-    if (item.kind === "directory") result.dirs++;
-    else {
-      result.files++;
-      result.bytes += item.size ?? 0;
-      result.unknown += Number(item.size == null);
-    }
-  }
+  for (let index = start; index < end; index++) countItem(result, items[index]);
   return result;
 }
 const addCounts = (a, b) => ({
@@ -90,38 +94,60 @@ function targetNames(entries) {
 }
 
 async function listTree(peer, source, signal, report) {
-  const items = [];
-  const stack = [];
-  async function visit(path, item) {
+  const root = {path: source, children: []};
+  const directories = [root];
+  const counts = emptyCounts();
+  report({current: source, counts: {...counts}});
+
+  for (let offset = 0; offset < directories.length;) {
     signal.throwIfAborted();
-    report({current: path});
-    const entries = await peer.call("list", {path, entry_ids: item?.entryIds});
-    stack.push({path, item, entries: targetNames(entries), next: 0});
+    const batch = directories.slice(offset, offset + inventoryBatchSize);
+    const folders = batch.map(({path, item}) => ({path, entry_ids: item?.entryIds}));
+    const listings = folders.length === 1 ? [await peer.call("list", folders[0])]
+      : await peer.call("list_many", {folders});
+    signal.throwIfAborted();
+
+    for (const [index, frame] of batch.entries()) {
+      for (const {name, targetName, kind, size, version, entry_id} of targetNames(listings[index])) {
+        const path = childPath(frame.path, name);
+        if (within(path, moveDirectory)) continue;
+        if (kind !== "directory" && kind !== "file") throw new Error("Tipo non supportato: " + path);
+        if (kind === "file" && size != null && (!Number.isSafeInteger(size) || size < 0)) {
+          throw new Error("Dimensione non valida: " + path);
+        }
+        const relative = childPath(frame.item?.relative ?? "/", targetName);
+        const item = {relative, kind, size: size ?? null, version: version ?? null};
+        const sourceRelative = path.slice(source === "/" ? 0 : source.length);
+        if (sourceRelative !== relative) item.sourceRelative = sourceRelative;
+        if (entry_id != null) item.entryIds = [...(frame.item?.entryIds ?? []), entry_id];
+        const node = {item};
+        frame.children.push(node);
+        countItem(counts, item);
+        if (kind === "directory") {
+          node.path = path;
+          node.children = [];
+          directories.push(node);
+        }
+      }
+    }
+    report({current: batch.at(-1).path, counts: {...counts}});
+    offset += batch.length;
   }
 
-  await visit(source, null);
+  // The checkpoint uses depth-first order with contiguous subtrees for skips and renames.
+  const items = [];
+  const stack = [{node: root, next: 0}];
   while (stack.length) {
     signal.throwIfAborted();
-    const frame = stack.at(-1);
-    if (frame.next === frame.entries.length) {
-      if (frame.item) frame.item.end = items.length;
+    const cursor = stack.at(-1);
+    if (cursor.next === cursor.node.children.length) {
+      if (cursor.node.item) cursor.node.item.end = items.length;
       stack.pop();
       continue;
     }
-    const {name, targetName, kind, size, version, entry_id} = frame.entries[frame.next++];
-    const path = childPath(frame.path, name);
-    if (within(path, moveDirectory)) continue;
-    if (kind !== "directory" && kind !== "file") throw new Error("Tipo non supportato: " + path);
-    if (kind === "file" && size != null && (!Number.isSafeInteger(size) || size < 0)) {
-      throw new Error("Dimensione non valida: " + path);
-    }
-    const relative = childPath(frame.item?.relative ?? "/", targetName);
-    const item = {relative, kind, size: size ?? null, version: version ?? null};
-    const sourceRelative = path.slice(source === "/" ? 0 : source.length);
-    if (sourceRelative !== relative) item.sourceRelative = sourceRelative;
-    if (entry_id != null) item.entryIds = [...(frame.item?.entryIds ?? []), entry_id];
-    items.push(item);
-    if (kind === "directory") await visit(path, item);
+    const node = cursor.node.children[cursor.next++];
+    items.push(node.item);
+    if (node.children) stack.push({node, next: 0});
   }
   return items;
 }
@@ -190,7 +216,8 @@ function validateJob(job) {
       !["scan", "copy", "discard"].includes(job.phase) ||
       movePath(job.source) !== job.source || movePath(job.destination) !== job.destination ||
       !Number.isSafeInteger(job.next) || job.next < 0 || !Array.isArray(job.redirects) ||
-      ![job.total, job.done, job.skipped].every(validCounts)) {
+      ![job.total, job.done, job.skipped].every(validCounts) ||
+      (job.timing != null && ![job.timing.scan, job.timing.copy].every(value => Number.isFinite(value) && value >= 0))) {
     throw new Error("Il database di FSmove non è valido.");
   }
   checkRoots(job.source, job.destination);
@@ -237,6 +264,19 @@ export class FSmove {
     this.canOverwrite = canOverwrite;
     this.checkMounts = checkMounts;
     this.job = null;
+    this.timing = emptyTiming();
+    this.timer = null;
+  }
+
+  elapsed() {
+    const timing = {...this.timing};
+    if (this.timer?.started != null) timing[this.timer.phase] += performance.now() - this.timer.started;
+    return timing;
+  }
+
+  stopTimer() {
+    this.timing = this.elapsed();
+    this.timer = null;
   }
 
   async load() {
@@ -245,13 +285,15 @@ export class FSmove {
       if (error.name !== "FileNotFoundError") throw error;
       this.job = null;
     }
+    this.timing = this.job?.timing ?? emptyTiming();
     if (this.job?.phase === "discard") await this.discard();
     return this.job;
   }
 
   async save(job) {
-    await this.peer.writeFile(checkpoint, encoder.encode(JSON.stringify(job)));
-    this.job = job;
+    const state = {...job, timing: this.elapsed()};
+    await this.peer.writeFile(checkpoint, encoder.encode(JSON.stringify(state)));
+    this.job = state;
   }
 
   async create(source, destination) {
@@ -263,9 +305,10 @@ export class FSmove {
     const existing = await statIfPresent(this.peer, moveDirectory);
     if (!existing) await this.peer.call("mkdir", {path: moveDirectory});
     else if (existing.kind !== "directory") throw new Error(moveDirectory + " deve essere una cartella.");
+    if (!this.timer) this.timing = emptyTiming();
     const job = {format: 1, id: crypto.randomUUID(), source, destination, phase: "scan",
       next: 0, total: emptyCounts(), done: emptyCounts(), skipped: emptyCounts(),
-      redirects: [], pending: null, target: null};
+      redirects: [], pending: null, target: null, timing: this.elapsed()};
     await this.peer.writeFile(checkpoint, encoder.encode(JSON.stringify(job)), {create_only: true});
     this.job = job;
   }
@@ -355,20 +398,46 @@ export class FSmove {
     }
   }
 
-  async run(signal, resolveConflict) {
+  async run(signal, resolveConflict, paths) {
+    if (this.timer) throw new Error("Una copia è già in corso.");
+    if (!this.job) this.timing = emptyTiming();
+    this.timer = {phase: this.job?.phase === "copy" ? "copy" : "scan", started: performance.now()};
+    try {
+      if (!await this.load()) {
+        this.timer.phase = "scan";
+        if (!paths) throw new Error("Nessuna copia da avviare.");
+        signal.throwIfAborted();
+        await this.create(paths.source, paths.destination);
+      }
+      this.timer.phase = this.job.phase;
+      const result = await this.runJob(signal, resolveConflict);
+      return {...result, timing: this.elapsed()};
+    } catch (error) {
+      this.timing = this.elapsed();
+      this.timer.started = null;
+      if (error === signal.reason && this.job && this.job.phase !== "discard") await this.save(this.job);
+      throw error;
+    } finally {
+      this.stopTimer();
+    }
+  }
+
+  async runJob(signal, resolveConflict) {
     const {peer, job, report} = this;
-    if (!job) throw new Error("Nessuna copia da avviare.");
     this.checkMounts(job.source, job.destination);
     await this.checkDirectories(job);
     signal.throwIfAborted();
     let items;
     if (job.phase === "scan") {
-      report({phase: "scan", job});
-      items = validateInventory(await listTree(peer, job.source, signal, report), job);
+      items = validateInventory(await listTree(peer, job.source, signal, metrics => {
+        report({phase: "scan", job, ...metrics});
+      }), job);
       signal.throwIfAborted();
       // The service stages the inventory write too, so a failed scan can be repeated.
       await peer.writeFile(inventoryPath(job.id), encoder.encode(JSON.stringify(items)));
       await this.save({...job, phase: "copy", total: count(items)});
+      this.stopTimer();
+      this.timer = {phase: "copy", started: performance.now()};
     } else {
       items = validateInventory(JSON.parse(decoder.decode(await peer.readFile(inventoryPath(job.id)))), job);
     }

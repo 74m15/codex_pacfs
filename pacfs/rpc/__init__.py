@@ -16,7 +16,8 @@ from .transfers import Transfers, TransferLimitError
 
 _MUTATIONS = {"write", "mkdir", "remove", "rename"}
 _TRANSFER = {"open_read", "read_chunk", "open_write", "write_chunk", "finish_write", "close_transfer"}
-_METHODS = set(BACKEND_METHODS) | _TRANSFER
+_METHODS = set(BACKEND_METHODS) | _TRANSFER | {"list_many"}
+_LIST_BATCH_LIMIT = 15
 _ERRORS = {
     "FileNotFoundError": FileNotFoundError, "FileExistsError": FileExistsError,
     "NotADirectoryError": NotADirectoryError, "IsADirectoryError": IsADirectoryError,
@@ -57,9 +58,29 @@ class Server:
             await self._transfers.close_transfer(transfer_id)
         self._transfers.sessions.clear()
 
+    async def _list_many(self, folders):
+        if not isinstance(folders, list) or not 1 <= len(folders) <= _LIST_BATCH_LIMIT:
+            raise ValueError(f"Expected between 1 and {_LIST_BATCH_LIMIT} folders")
+        if any(not isinstance(folder, dict) for folder in folders):
+            raise ValueError("Expected parameters for each folder")
+
+        async def list_one(folder):
+            return await self.backend.list(**folder)
+
+        results = await asyncio.gather(
+            *(list_one(folder) for folder in folders), return_exceptions=True,
+        )
+        # Keep the export connection open until every listing finishes, even when one fails.
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return results
+
     async def _apply(self, method, params, key, fingerprint):
         if method in _TRANSFER:
             return await getattr(self._transfers, method)(**params)
+        if method == "list_many":
+            return await self._list_many(**params)
         if method == "read":
             data = bytearray()
             async with aclosing(iter_backend(self.backend, params["path"])) as chunks:

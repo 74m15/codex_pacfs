@@ -240,6 +240,7 @@ dialog p { overflow-wrap: anywhere; }
 .fsmove-counts { margin: .65rem 0 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: .45rem; }
 .fsmove-counts dt, .fsmove-status, .fsmove-picker-status { color: var(--muted); font-size: .82rem; }
 .fsmove-counts dd { margin: .1rem 0 0; font-variant-numeric: tabular-nums; }
+.fsmove-times { border-top: 1px solid var(--line); padding-top: .65rem; }
 .fsmove-resume p, .fsmove-conflict p, .fsmove-status { overflow-wrap: anywhere; }
 .fsmove-conflict p, .fsmove-resume p { margin: 0 0 .45rem; }
 .fsmove [data-error="true"] { color: #ffc0b7; }

@@ -5,6 +5,15 @@ const number = new Intl.NumberFormat("it-IT", {maximumFractionDigits: 1});
 const formatBytes = bytes => number.format(bytes / (bytes >= 1e9 ? 1e9 : 1e6)) +
   (bytes >= 1e9 ? " GB" : " MB");
 
+function formatTime(milliseconds) {
+  const tenths = Math.floor(milliseconds / 100);
+  const hours = Math.floor(tenths / 36_000);
+  const minutes = Math.floor(tenths / 600) % 60;
+  const seconds = Math.floor(tenths / 10) % 60;
+  return [hours, minutes, seconds].map(value => String(value).padStart(2, "0")).join(":") +
+    "," + (tenths % 10);
+}
+
 function picker(panel, getPeer) {
   const dialog = panel.querySelector(".fsmove-picker");
   const tree = dialog.querySelector(".fsmove-tree");
@@ -152,19 +161,31 @@ export function moveDashboard(panel, {connect, onActivity, canOverwrite, checkMo
   const setup = select(".fsmove-paths");
   const prompt = select(".fsmove-resume");
   const dashboard = select(".fsmove-dashboard");
+  const times = select(".fsmove-times");
   const conflict = select(".fsmove-conflict");
   const status = select(".fsmove-status");
   const controls = select(".fsmove-controls");
   const source = setup.elements.source;
   const destination = setup.elements.destination;
   const pick = picker(panel, () => peer);
-  let move, peer, active, controller, joining, lastCopy, closed = false, clearing = false, startupPrompt = false;
+  let move, peer, active, controller, joining, lastCopy, refresh;
+  let closed = false, clearing = false, startupPrompt = false;
   let leave;
   const lifetime = new Promise(resolve => { leave = resolve; });
 
-  function message(text, error = false) {
+  function message(text, error = false, preparing = false) {
     status.dataset.error = String(error);
-    status.textContent = text;
+    control("message").textContent = text;
+    control("warning").hidden = !preparing;
+  }
+
+  function renderTime() {
+    if (closed) return;
+    const {scan, copy} = move.elapsed();
+    control("scan-time").textContent = formatTime(scan);
+    control("copy-time").textContent = formatTime(copy);
+    control("total-time").textContent = formatTime(scan + copy);
+    times.hidden = false;
   }
 
   function update() {
@@ -182,7 +203,7 @@ export function moveDashboard(panel, {connect, onActivity, canOverwrite, checkMo
     control("discard").disabled = clearing;
   }
 
-  function report({phase, job, entries, current, bytes = 0, size}) {
+  function report({phase, job, entries, current, counts, bytes = 0, size}) {
     if (closed) return;
     if (phase) dashboard.hidden = false;
     if (current) {
@@ -194,9 +215,14 @@ export function moveDashboard(panel, {connect, onActivity, canOverwrite, checkMo
       lastCopy = null;
       progress.removeAttribute("value");
       control("percent").textContent = "";
-      for (const key of ["dirs", "files", "bytes"]) control(key).textContent = "Inventario in corso";
+      const {dirs = 0, files = 0, bytes: knownBytes = 0, unknown = 0} = counts ?? {};
+      control("dirs").textContent = dirs + " lette";
+      control("files").textContent = files + " letti";
+      control("bytes").textContent = formatBytes(knownBytes) + " rilevati" +
+        (unknown ? " + " + unknown + " senza dimensione" : "");
       control("skipped").hidden = true;
     } else if (phase === "copy") {
+      if (!control("warning").hidden) message("Copia in corso…");
       lastCopy = {phase, entries};
       const {done, total, skipped, next} = job;
       const ratio = entries === 0 ? 1 : (next + (size ? Math.min(bytes / size, .99) : 0)) / entries;
@@ -241,12 +267,15 @@ export function moveDashboard(panel, {connect, onActivity, canOverwrite, checkMo
     startupPrompt = false;
     controller = new AbortController();
     const {signal} = controller;
-    message("Preparazione della copia…");
+    if (move.job?.phase === "copy") {
+      message("Copia in corso…");
+    } else {
+      message("Preparazione della copia…", false, true);
+      report({phase: "scan", current: source.value});
+    }
     active = (async () => {
       try {
-        if (!await move.load()) await move.create(source.value, destination.value);
-        signal.throwIfAborted();
-        const result = await move.run(signal, resolveConflict);
+        const result = await move.run(signal, resolveConflict, {source: source.value, destination: destination.value});
         message("Copia completata · " + result.done.files + " file e " + result.done.dirs + " cartelle.");
       } catch (error) {
         if (lastCopy && move.job?.phase === "copy") {
@@ -257,9 +286,13 @@ export function moveDashboard(panel, {connect, onActivity, canOverwrite, checkMo
         } else message(error.message, true);
       }
     })();
+    renderTime();
+    refresh = setInterval(renderTime, 100);
     onActivity();
     update();
     await active;
+    clearInterval(refresh);
+    renderTime();
     active = null;
     onActivity();
     update();
@@ -324,6 +357,7 @@ export function moveDashboard(panel, {connect, onActivity, canOverwrite, checkMo
           destination.value = job.destination;
           startupPrompt = true;
           control("paths").textContent = "Copia salvata da " + job.source + " a " + job.destination + ".";
+          renderTime();
         }
         message("");
         update();
@@ -341,6 +375,7 @@ export function moveDashboard(panel, {connect, onActivity, canOverwrite, checkMo
     get running() { return Boolean(active) || clearing; },
     close() {
       closed = true;
+      clearInterval(refresh);
       controller?.abort();
       pick.close();
       leave();

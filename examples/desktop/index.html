@@ -82,6 +82,11 @@
         </dl>
         <p data-move-skipped hidden></p>
       </div>
+      <dl class="fsmove-counts fsmove-times" aria-label="Tempi della copia" hidden>
+        <div><dt>Tempo di preparazione</dt><dd data-move-scan-time></dd></div>
+        <div><dt>Tempo di copia</dt><dd data-move-copy-time></dd></div>
+        <div><dt>Tempo totale</dt><dd data-move-total-time></dd></div>
+      </dl>
       <div class="fsmove-conflict" aria-label="Conflitto a destinazione" hidden>
         <p></p>
         <div class="inline">
@@ -90,7 +95,10 @@
           <button type="button" value="overwrite">Sovrascrivi</button>
         </div>
       </div>
-      <p class="fsmove-status" role="status" aria-live="polite"></p>
+      <p class="fsmove-status" role="status" aria-live="polite">
+        <span data-move-message></span>
+        <strong data-move-warning hidden>NON CHIUDERE L'APPLICAZIONE IN QUESTA FASE</strong>
+      </p>
       <div class="fsmove-controls inline" hidden>
         <button type="button" class="primary" data-move-start>Start</button>
         <button type="button" data-move-pause>Pausa</button>

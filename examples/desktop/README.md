@@ -233,10 +233,14 @@ Nella selezione della destinazione, **Nuovo folder** crea una
 sottocartella della cartella evidenziata. La destinazione deve trovarsi
 fuori dalla sorgente.
 
-**Start** visita la sorgente, registra metadati e percorsi in
-`/documenti/FSmove` e avvia la copia a blocchi. Il cruscotto mostra
-l'elemento corrente, l'avanzamento e i conteggi di cartelle, file e dati
-copiati, mancanti o saltati. Lo stato viene aggiornato dopo ogni elemento.
+**Start** legge i metadati di un massimo di 15 cartelle in parallelo e
+mostra quante cartelle e file ha rilevato, con il volume dei dati noto
+finora. Tieni aperta l'app mentre prepara l'inventario. Quando salva
+l'inventario in `/documenti/FSmove`, inizia la copia a blocchi. Il
+cruscotto mostra l'elemento corrente, l'avanzamento e i conteggi di
+cartelle, file e dati copiati, mancanti o saltati. Lo stato viene
+aggiornato dopo ogni elemento. I tempi di preparazione, copia e totale
+si accumulano tra le riprese ed escludono il tempo in pausa.
 Se più elementi nella stessa cartella sorgente hanno lo stesso nome, il
 primo lo conserva e gli altri ricevono un progressivo, per esempio
 `foto (1).jpg`, `foto (2).jpg` o `Album (1)`. Il progressivo evita i

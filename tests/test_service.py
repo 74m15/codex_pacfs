@@ -1,3 +1,4 @@
+import asyncio
 import errno
 import tempfile
 import unittest
@@ -49,6 +50,41 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await read_only.operation("stat", {"path": "/"})
         self.assertNotIn("ro", self.vfs.status()["exports"])
+
+    async def test_batched_listing_is_concurrent_ordered_and_bound_to_the_export(self):
+        reached_limit = asyncio.Event()
+        release = asyncio.Event()
+        started = []
+        backend = LocalBackend(self.root)
+
+        async def list_folder(path):
+            started.append(path)
+            if len(started) == 15:
+                reached_limit.set()
+            await release.wait()
+            return [{"name": path}]
+
+        backend.list = list_folder
+        self.vfs.register_backend("batch", backend)
+        self.vfs.mount("/batch", "batch")
+        self.vfs.create_export("batch", root="/batch/shared", read_only=True)
+        connection = self.vfs.connect("batch")
+        remote = RemoteBackend(connection.rpc)
+        folders = [{"path": f"/folder-{index}"} for index in range(15)]
+        task = asyncio.create_task(remote._call("list_many", folders=folders))
+        try:
+            await asyncio.wait_for(reached_limit.wait(), timeout=2)
+            self.assertTrue(connection.busy)
+            self.assertFalse(task.done())
+        finally:
+            release.set()
+            result = await task
+        self.assertEqual(result, [[{"name": "/shared" + item["path"]}] for item in folders])
+        with self.assertRaises(ValueError):
+            await remote._call("list_many", folders=folders + [{"path": "/excess"}])
+        with self.assertRaises(ValueError):
+            await remote._call("list_many", folders=[{"path": "/../secret"}])
+        self.assertEqual(len(started), 15)
 
     async def test_seek_staging_close_retry_and_affected_mount_busy(self):
         file = self.root / "shared" / "data"

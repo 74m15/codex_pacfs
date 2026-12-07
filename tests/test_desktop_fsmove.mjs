@@ -39,6 +39,7 @@ function fixture() {
           return [...entries].filter(([key]) => key.slice(0, key.lastIndexOf("/")) === path)
             .map(([key, item]) => ({...item, name: key.split("/").at(-1)}));
         }
+        case "list_many": return Promise.all(params.folders.map(folder => peer.call("list", folder)));
         case "mkdir":
           if (entries.has(path)) throw new FsError("FileExistsError", path);
           directory(path);
@@ -87,6 +88,63 @@ const source = "/work/source";
 const destination = "/documenti/dest";
 const signal = () => new AbortController().signal;
 const unexpectedConflict = () => assert.fail("Unexpected conflict");
+
+test("inventory reports running totals while reading up to fifteen folders per batch", async () => {
+  const f = fixture();
+  const folders = Array.from({length: 18}, (_, index) => "folder-" + index);
+  for (const name of folders) {
+    f.directory(source + "/" + name);
+    f.file(source + "/" + name + "/data", "abc");
+  }
+  const batches = [];
+  const call = f.peer.call;
+  f.peer.call = (method, params) => {
+    if (method === "list_many") batches.push(params.folders.length);
+    return call(method, params);
+  };
+  const counters = [];
+  const copy = new FSmove(f.peer, {report(update) {
+    if (update.phase === "scan") counters.push(update.counts);
+  }});
+  await copy.run(signal(), unexpectedConflict, {source, destination});
+  assert.deepEqual(batches, [15, 3]);
+  assert.deepEqual(counters, [
+    {dirs: 0, files: 0, bytes: 0, unknown: 0},
+    {dirs: 18, files: 0, bytes: 0, unknown: 0},
+    {dirs: 18, files: 15, bytes: 45, unknown: 0},
+    {dirs: 18, files: 18, bytes: 54, unknown: 0},
+  ]);
+  assert.deepEqual(f.commits, folders.map(name => destination + "/" + name + "/data"));
+});
+
+test("timers retain preparation and active copy time across pause and resume", async t => {
+  let time = 0;
+  t.mock.method(performance, "now", () => time);
+  const f = fixture();
+  f.file(source + "/data", "abc");
+  const call = f.peer.call;
+  f.peer.call = (method, params) => {
+    if (method === "list") time += 250;
+    return call(method, params);
+  };
+  const controller = new AbortController();
+  f.peer.onWrite = () => {
+    time += 500;
+    controller.abort();
+  };
+  const copy = f.newCopy();
+  await assert.rejects(copy.run(controller.signal, unexpectedConflict, {source, destination}), {name: "AbortError"});
+  assert.deepEqual(copy.elapsed(), {scan: 250, copy: 500});
+
+  time += 10_000;
+  const resumed = f.newCopy();
+  await resumed.load();
+  assert.deepEqual(resumed.elapsed(), {scan: 250, copy: 500});
+  f.peer.onWrite = () => { time += 350; };
+  const result = await resumed.run(signal(), unexpectedConflict);
+  assert.deepEqual(result.timing, {scan: 250, copy: 850});
+  assert.deepEqual(resumed.elapsed(), result.timing);
+});
 
 test("copy merges folders and offers safe choices for file and folder name conflicts", async () => {
   const f = fixture();
