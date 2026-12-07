@@ -1,0 +1,350 @@
+import {childPath} from "./explorer-transfers.mjs";
+import {FSmove, moveDirectory, movePath, within} from "./fsmove.mjs";
+
+const number = new Intl.NumberFormat("it-IT", {maximumFractionDigits: 1});
+const formatBytes = bytes => number.format(bytes / (bytes >= 1e9 ? 1e9 : 1e6)) +
+  (bytes >= 1e9 ? " GB" : " MB");
+
+function picker(panel, getPeer) {
+  const dialog = panel.querySelector(".fsmove-picker");
+  const tree = dialog.querySelector(".fsmove-tree");
+  const subtitle = dialog.querySelector("h2");
+  const selected = dialog.querySelector(".fsmove-selected");
+  const status = dialog.querySelector(".fsmove-picker-status");
+  const form = dialog.querySelector(".fsmove-new-folder");
+  const newFolder = dialog.querySelector('[data-picker="new"]');
+  const select = dialog.querySelector('[data-picker="select"]');
+  let field, current, generation = 0, creating = false;
+  const nodes = new Map();
+
+  function choose(node) {
+    nodes.get(current)?.button.setAttribute("aria-pressed", "false");
+    current = node.path;
+    node.button.setAttribute("aria-pressed", "true");
+    selected.textContent = current;
+    select.disabled = within(current, moveDirectory);
+    newFolder.disabled = creating || within(current, moveDirectory);
+  }
+
+  function branch(path, label) {
+    const row = document.createElement("li");
+    const details = document.createElement("details");
+    const title = document.createElement("summary");
+    title.textContent = label;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Usa " + label;
+    button.setAttribute("aria-pressed", "false");
+    const children = document.createElement("ul");
+    const node = {path, details, button, children, request: null};
+    nodes.set(path, node);
+    row.append(details);
+    details.append(title, button, children);
+    button.onclick = () => choose(node);
+    details.ontoggle = () => { if (details.open) void expand(node).catch(showError); };
+    return row;
+  }
+
+  function showError(error) {
+    if (!dialog.open) return;
+    status.textContent = error.message;
+    status.dataset.error = "true";
+  }
+
+  function expand(node) {
+    if (!node.request) {
+      const expected = generation;
+      node.request = getPeer().call("list", {path: node.path}).then(entries => {
+        if (expected !== generation || !node.details.isConnected) return;
+        const folders = entries.filter(entry => entry.kind === "directory")
+          .sort((a, b) => a.name.localeCompare(b.name, "it"));
+        const added = new Set();
+        for (const {name} of folders) {
+          const path = childPath(node.path, name);
+          if (within(path, moveDirectory) || added.has(path)) continue;
+          added.add(path);
+          node.children.append(branch(path, name));
+        }
+      }).catch(error => {
+        node.request = null;
+        if (expected === generation) throw error;
+      });
+    }
+    node.details.open = true;
+    return node.request;
+  }
+
+  async function open(input, destination) {
+    const expected = ++generation;
+    field = input;
+    status.textContent = "";
+    form.hidden = true;
+    newFolder.hidden = !destination;
+    subtitle.textContent = destination ? "Scegli la destinazione" : "Scegli la sorgente";
+    nodes.clear();
+    const root = document.createElement("ul");
+    root.append(branch("/", "/"));
+    tree.replaceChildren(root);
+    choose(nodes.get("/"));
+    dialog.showModal();
+    try {
+      await expand(nodes.get("/"));
+      if (!input.value) return;
+      let path = "";
+      for (const part of movePath(input.value).split("/").filter(Boolean)) {
+        path += "/" + part;
+        const node = nodes.get(path);
+        if (!node || expected !== generation) return;
+        choose(node);
+        await expand(node);
+      }
+    } catch (error) {
+      if (expected === generation) showError(error);
+    }
+  }
+
+  newFolder.onclick = () => {
+    form.reset();
+    form.hidden = false;
+    form.elements.folder.focus();
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (creating) return;
+    const expected = generation;
+    const parent = nodes.get(current);
+    status.textContent = "";
+    creating = true;
+    newFolder.disabled = true;
+    form.querySelector("button").disabled = true;
+    try {
+      const name = form.elements.folder.value;
+      const path = childPath(parent.path, name);
+      if (within(path, moveDirectory)) throw new Error("Cartella riservata a FSmove.");
+      await getPeer().call("mkdir", {path});
+      if (expected !== generation) return;
+      await expand(parent);
+      if (expected !== generation) return;
+      if (!nodes.has(path)) parent.children.append(branch(path, name));
+      choose(nodes.get(path));
+      form.hidden = true;
+    } catch (error) {
+      if (expected === generation) showError(error);
+    } finally {
+      creating = false;
+      form.querySelector("button").disabled = false;
+      newFolder.disabled = within(current, moveDirectory);
+    }
+  };
+  select.onclick = () => {
+    field.value = current;
+    field.dispatchEvent(new Event("input"));
+    dialog.close();
+  };
+  dialog.querySelector('[data-picker="cancel"]').onclick = () => dialog.close();
+  dialog.addEventListener("close", () => { generation++; });
+  return {open, close() { if (dialog.open) dialog.close(); }};
+}
+
+export function moveDashboard(panel, {connect, onActivity, canOverwrite, checkMounts}) {
+  const select = selector => panel.querySelector(selector);
+  const control = key => select("[data-move-" + key + "]");
+  const setup = select(".fsmove-paths");
+  const prompt = select(".fsmove-resume");
+  const dashboard = select(".fsmove-dashboard");
+  const conflict = select(".fsmove-conflict");
+  const status = select(".fsmove-status");
+  const controls = select(".fsmove-controls");
+  const source = setup.elements.source;
+  const destination = setup.elements.destination;
+  const pick = picker(panel, () => peer);
+  let move, peer, active, controller, joining, lastCopy, closed = false, clearing = false, startupPrompt = false;
+  let leave;
+  const lifetime = new Promise(resolve => { leave = resolve; });
+
+  function message(text, error = false) {
+    status.dataset.error = String(error);
+    status.textContent = text;
+  }
+
+  function update() {
+    if (closed) return;
+    const ready = Boolean(move);
+    setup.hidden = !ready || startupPrompt || Boolean(move.job) || Boolean(active);
+    prompt.hidden = !ready || !startupPrompt;
+    controls.hidden = !ready || startupPrompt;
+    control("start").textContent = move?.job ? "Riprendi" : "Start";
+    control("start").disabled = !ready || clearing || Boolean(active) ||
+      (!move.job && !(source.value.trim() && destination.value.trim()));
+    control("pause").disabled = !active || controller?.signal.aborted;
+    control("stop").disabled = clearing || (!active && !move?.job);
+    control("resume").disabled = clearing;
+    control("discard").disabled = clearing;
+  }
+
+  function report({phase, job, entries, current, bytes = 0, size}) {
+    if (closed) return;
+    if (phase) dashboard.hidden = false;
+    if (current) {
+      control("current").textContent = current;
+      control("current").title = current;
+    }
+    const progress = dashboard.querySelector("progress");
+    if (phase === "scan") {
+      lastCopy = null;
+      progress.removeAttribute("value");
+      control("percent").textContent = "";
+      for (const key of ["dirs", "files", "bytes"]) control(key).textContent = "Inventario in corso";
+      control("skipped").hidden = true;
+    } else if (phase === "copy") {
+      lastCopy = {phase, entries};
+      const {done, total, skipped, next} = job;
+      const ratio = entries === 0 ? 1 : (next + (size ? Math.min(bytes / size, .99) : 0)) / entries;
+      progress.value = ratio;
+      control("percent").textContent = number.format(ratio * 100) + "%";
+      control("dirs").textContent = done.dirs + " copiate · " + (total.dirs - done.dirs - skipped.dirs) + " da copiare";
+      control("files").textContent = done.files + " copiati · " + (total.files - done.files - skipped.files) + " da copiare";
+      const remaining = Math.max(0, total.bytes - done.bytes - skipped.bytes - bytes);
+      const unknown = total.unknown - skipped.unknown;
+      control("bytes").textContent = formatBytes(done.bytes + bytes) + " copiati · " +
+        formatBytes(remaining) + " da copiare" + (unknown > 0 ? " + file di dimensione ignota" : "");
+      control("skipped").textContent = "Saltati: " + skipped.dirs + " cartelle, " + skipped.files + " file.";
+      control("skipped").hidden = !(skipped.dirs || skipped.files);
+    }
+  }
+
+  function resolveConflict({target, overwrite}, signal) {
+    signal.throwIfAborted();
+    conflict.querySelector("p").textContent = "Esiste già " + target + ". Scegli come proseguire." +
+      (overwrite ? "" : " Per questo elemento sono disponibili Salta e Rinomina copia.");
+    conflict.querySelector('[value="overwrite"]').disabled = !overwrite;
+    conflict.hidden = false;
+    conflict.querySelector("button").focus();
+    return new Promise((resolve, reject) => {
+      function finish() {
+        conflict.hidden = true;
+        conflict.onclick = null;
+        signal.removeEventListener("abort", cancel);
+      }
+      function cancel() { finish(); reject(signal.reason); }
+      conflict.onclick = ({target: button}) => {
+        if (!button.matches("button:not(:disabled)")) return;
+        finish();
+        resolve(button.value);
+      };
+      signal.addEventListener("abort", cancel, {once: true});
+    });
+  }
+
+  async function start() {
+    if (closed || clearing || active || !move) return;
+    startupPrompt = false;
+    controller = new AbortController();
+    const {signal} = controller;
+    message("Preparazione della copia…");
+    active = (async () => {
+      try {
+        if (!await move.load()) await move.create(source.value, destination.value);
+        signal.throwIfAborted();
+        const result = await move.run(signal, resolveConflict);
+        message("Copia completata · " + result.done.files + " file e " + result.done.dirs + " cartelle.");
+      } catch (error) {
+        if (lastCopy && move.job?.phase === "copy") {
+          report({...lastCopy, job: move.job, current: error === signal.reason ? "In pausa" : "Copia sospesa"});
+        }
+        if (error === signal.reason) {
+          if (!clearing) message("Copia in pausa. Puoi riprenderla da questa finestra o al prossimo avvio.");
+        } else message(error.message, true);
+      }
+    })();
+    onActivity();
+    update();
+    await active;
+    active = null;
+    onActivity();
+    update();
+  }
+
+  function pause() {
+    controller?.abort();
+    update();
+  }
+
+  async function discard() {
+    if (clearing || closed) return;
+    clearing = true;
+    pause();
+    message("Interruzione della copia…");
+    joining = (async () => {
+      try {
+        await active;
+        await move.load();
+        await move.discard();
+        startupPrompt = false;
+        dashboard.hidden = true;
+        message("Copia interrotta. Puoi configurare una nuova copia.");
+      } catch (error) { message(error.message, true); }
+    })();
+    onActivity();
+    await joining;
+    clearing = false;
+    joining = null;
+    onActivity();
+    update();
+  }
+
+  control("start").onclick = control("resume").onclick = () => { void start(); };
+  control("pause").onclick = pause;
+  control("stop").onclick = control("discard").onclick = () => { void discard(); };
+  setup.onsubmit = event => {
+    event.preventDefault();
+    if (!control("start").disabled) void start();
+  };
+  setup.oninput = update;
+  for (const button of panel.querySelectorAll("[data-pick]")) {
+    button.onclick = () => void pick.open(setup.elements[button.dataset.pick], button.dataset.pick === "destination");
+  }
+
+  async function register() {
+    message("Connessione al VFS…");
+    if (!navigator.locks) throw new Error("Il browser non può coordinare FSmove tra più schede.");
+    await navigator.locks.request("pacos:fsmove", {ifAvailable: true}, async lock => {
+      if (closed) return;
+      if (!lock) throw new Error("FSmove è aperto in un’altra scheda. Chiudilo lì e riapri questa finestra.");
+      const session = await connect();
+      try {
+        if (closed) return;
+        peer = session.peer;
+        const copy = new FSmove(peer, {report, canOverwrite, checkMounts});
+        const job = await copy.load();
+        if (closed) return;
+        move = copy;
+        if (job) {
+          source.value = job.source;
+          destination.value = job.destination;
+          startupPrompt = true;
+          control("paths").textContent = "Copia salvata da " + job.source + " a " + job.destination + ".";
+        }
+        message("");
+        update();
+        if (job) control("resume").focus();
+        await lifetime;
+        await active;
+        await joining;
+      } finally { await session.close(); }
+    });
+  }
+
+  const connection = register().catch(error => { if (!closed) message(error.message, true); });
+  return {
+    focus() { (startupPrompt ? control("resume") : setup.hidden ? panel : source).focus(); },
+    get running() { return Boolean(active) || clearing; },
+    close() {
+      closed = true;
+      controller?.abort();
+      pick.close();
+      leave();
+      return connection;
+    },
+  };
+}

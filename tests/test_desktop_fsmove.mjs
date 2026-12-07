@@ -1,0 +1,198 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {decodeBytes, FsError} from "../pacfs/browser/rpc.mjs";
+import {FSmove, moveDirectory} from "../examples/desktop/fsmove.mjs";
+
+const encode = value => new TextEncoder().encode(value);
+const decode = value => new TextDecoder().decode(value);
+
+function fixture() {
+  const entries = new Map();
+  const staged = new Map();
+  const commits = [];
+  let version = 0;
+  const entry = path => {
+    const item = entries.get(path);
+    if (!item) throw new FsError("FileNotFoundError", path);
+    return item;
+  };
+  const save = (path, data) => entries.set(path, {kind: "file", size: data.length, version: String(version++), data});
+  const directory = path => entries.set(path, {kind: "directory", size: null, version: null});
+  for (const path of ["/work", "/work/source", "/documenti", "/documenti/dest"]) directory(path);
+  const peer = {
+    async readFile(path) { return entry(path).data; },
+    async writeFile(path, data, {create_only} = {}) {
+      if (create_only && entries.has(path)) throw new FsError("FileExistsError", path);
+      save(path, data);
+    },
+    async *readChunks(path) {
+      const data = entry(path).data;
+      for (let offset = 0; offset < data.length; offset += 400_000) yield data.slice(offset, offset + 400_000);
+    },
+    async call(method, params) {
+      const {path, transfer_id} = params;
+      switch (method) {
+        case "stat": return entry(path);
+        case "list": {
+          entry(path);
+          return [...entries].filter(([key]) => key.slice(0, key.lastIndexOf("/")) === path)
+            .map(([key, item]) => ({...item, name: key.split("/").at(-1)}));
+        }
+        case "mkdir":
+          if (entries.has(path)) throw new FsError("FileExistsError", path);
+          directory(path);
+          return;
+        case "remove":
+          entry(path);
+          entries.delete(path);
+          return;
+        case "open_write":
+          staged.set(transfer_id, {...params, parts: [], size: 0});
+          return {chunk_size: 128 * 1024};
+        case "write_chunk": {
+          const transfer = staged.get(transfer_id);
+          const data = decodeBytes(params.data_b64);
+          assert.equal(params.offset, transfer.size);
+          transfer.parts.push(data);
+          transfer.size += data.length;
+          peer.onWrite?.(transfer);
+          return {offset: transfer.size};
+        }
+        case "finish_write": {
+          const transfer = staged.get(transfer_id);
+          const existing = entries.get(transfer.path);
+          assert.equal(params.size, transfer.size);
+          if (transfer.create_only && existing) throw new FsError("FileExistsError", transfer.path);
+          if (transfer.version != null && existing?.version !== transfer.version) {
+            throw new FsError("ConflictError", transfer.path);
+          }
+          save(transfer.path, new Uint8Array(await new Blob(transfer.parts).arrayBuffer()));
+          commits.push(transfer.path);
+          peer.onCommit?.(transfer.path);
+          return;
+        }
+        case "close_transfer":
+          staged.delete(transfer_id);
+          return;
+        default: throw new Error("Unexpected RPC " + method);
+      }
+    },
+  };
+  return {peer, entries, staged, commits, directory, file: (path, data) => save(path, encode(data)),
+    newCopy: () => new FSmove(peer, {report() {}, canOverwrite: () => true})};
+}
+
+const source = "/work/source";
+const destination = "/documenti/dest";
+const signal = () => new AbortController().signal;
+const unexpectedConflict = () => assert.fail("Unexpected conflict");
+
+test("copy merges folders and offers safe choices for file and folder name conflicts", async () => {
+  const f = fixture();
+  f.directory(source + "/sub");
+  f.directory(source + "/sub/empty");
+  f.directory(source + "/shared");
+  f.directory(destination + "/shared");
+  f.file(source + "/shared/added", "addition");
+  f.file(destination + "/shared/kept", "keep");
+  f.file(source + "/replace", "new");
+  f.file(source + "/skip", "new");
+  f.file(source + "/sub/data", "content");
+  f.file(destination + "/sub", "existing file");
+  f.file(destination + "/replace", "old");
+  f.file(destination + "/skip", "keep");
+  const copy = f.newCopy();
+  await copy.create(source, destination);
+  const choices = {sub: "rename", replace: "overwrite", skip: "skip"};
+  const result = await copy.run(signal(), ({target, overwrite}) => {
+    const name = target.split("/").at(-1);
+    assert.equal(overwrite, name !== "sub");
+    return choices[name];
+  });
+  assert.equal(result.done.dirs, 3);
+  assert.equal(result.done.files, 3);
+  assert.equal(result.skipped.files, 1);
+  assert.equal(decode(f.entries.get(destination + "/sub (1)/data").data), "content");
+  assert.equal(f.entries.get(destination + "/sub (1)/empty").kind, "directory");
+  assert.equal(decode(f.entries.get(destination + "/sub").data), "existing file");
+  assert.equal(decode(f.entries.get(destination + "/replace").data), "new");
+  assert.equal(decode(f.entries.get(destination + "/skip").data), "keep");
+  assert.equal(decode(f.entries.get(destination + "/shared/added").data), "addition");
+  assert.equal(decode(f.entries.get(destination + "/shared/kept").data), "keep");
+  assert.equal([...f.entries].filter(([path]) => path.startsWith(moveDirectory + "/")).length, 0);
+});
+
+test("pause discards staged blocks and a new instance resumes at the saved file", async () => {
+  const f = fixture();
+  f.file(source + "/first", "done");
+  f.file(source + "/second", "a".repeat(1_100_000));
+  const copy = f.newCopy();
+  await copy.create(source, destination);
+  const controller = new AbortController();
+  f.peer.onWrite = transfer => {
+    if (transfer.path.endsWith("/second")) controller.abort();
+  };
+  await assert.rejects(copy.run(controller.signal, unexpectedConflict), {name: "AbortError"});
+  assert.equal(f.staged.size, 0);
+  assert.equal(f.entries.has(destination + "/second"), false);
+
+  const resumed = f.newCopy();
+  assert.equal((await resumed.load()).next, 1);
+  delete f.peer.onWrite;
+  const result = await resumed.run(signal(), unexpectedConflict);
+  assert.equal(result.done.files, 2);
+  assert.equal(f.entries.get(destination + "/second").size, 1_100_000);
+  assert.deepEqual(f.commits, [destination + "/first", destination + "/second"]);
+});
+
+test("a lost commit reply is reconciled from the persisted fingerprint", async () => {
+  const f = fixture();
+  f.file(source + "/file", "content");
+  const copy = f.newCopy();
+  await copy.create(source, destination);
+  f.peer.onCommit = () => { throw new Error("Lost response"); };
+  await assert.rejects(copy.run(signal(), unexpectedConflict), /Lost response/);
+  const resumed = f.newCopy();
+  assert.equal((await resumed.load()).pending.target, destination + "/file");
+  const result = await resumed.run(signal(), unexpectedConflict);
+  assert.equal(result.done.files, 1);
+  assert.deepEqual(f.commits, [destination + "/file"]);
+});
+
+test("discard clears the job and leaves completed and pre-existing entries intact", async () => {
+  const f = fixture();
+  f.file(source + "/first", "done");
+  f.file(source + "/second", "source");
+  f.file(destination + "/second", "keep");
+  const copy = f.newCopy();
+  await copy.create(source, destination);
+  const controller = new AbortController();
+  await assert.rejects(copy.run(controller.signal, () => {
+    controller.abort();
+    throw controller.signal.reason;
+  }), {name: "AbortError"});
+  const reopened = f.newCopy();
+  assert.ok(await reopened.load());
+  await reopened.discard();
+  assert.equal(await reopened.load(), null);
+  assert.equal(decode(f.entries.get(destination + "/first").data), "done");
+  assert.equal(decode(f.entries.get(destination + "/second").data), "keep");
+  assert.equal([...f.entries].filter(([path]) => path.startsWith(moveDirectory + "/")).length, 0);
+});
+
+test("copy rejects destinations in the source and refuses a changed source file", async () => {
+  const f = fixture();
+  f.file(source + "/a", "initial");
+  const copy = f.newCopy();
+  await assert.rejects(copy.create(source, source + "/inside"), /fuori dalla sorgente/);
+  await copy.create(source, destination);
+  const list = f.peer.call;
+  f.peer.call = async (method, params) => {
+    const result = await list(method, params);
+    if (method === "list") f.file(source + "/a", "changed");
+    return result;
+  };
+  await assert.rejects(copy.run(signal(), unexpectedConflict), /sorgente è cambiata/);
+  assert.equal(f.entries.has(destination + "/a"), false);
+});

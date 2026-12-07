@@ -12,34 +12,92 @@
 </head>
 <body>
   <main id="desktop" aria-label="Desktop pacfs">
-    <nav class="launchers" aria-label="Applicazioni">
-      <button class="launcher" id="open-terminal" type="button">
-        <span class="app-icon terminal-icon" aria-hidden="true"><span>❯<b>_</b></span></span>
-        <span class="app-name">Terminale</span>
-      </button>
-      <button class="launcher" id="open-settings" type="button">
-        <span class="app-icon settings-icon" aria-hidden="true"><span>⚙</span></span>
-        <span class="app-name">Impostazioni</span>
-      </button>
-      <button class="launcher" id="open-explorer" type="button">
-        <span class="app-icon explorer-icon" aria-hidden="true"><span></span></span>
-        <span class="app-name">Esplora file</span>
-      </button>
-      <button class="launcher" id="open-speed" type="button">
-        <span class="app-icon speed-icon" aria-hidden="true"><span></span></span>
-        <span class="app-name">VFS Speed</span>
-      </button>
-    </nav>
     <header class="desktop-bar">
       <button id="pacos-menu-toggle" type="button" aria-expanded="false" aria-controls="pacos-menu">
         <canvas width="48" height="48" aria-hidden="true"></canvas>PacOS
       </button>
-      <nav id="pacos-menu" aria-label="Applicazioni PacOS" hidden></nav>
+      <nav id="pacos-menu" aria-label="Applicazioni PacOS" hidden>
+        <button id="open-terminal" type="button">Terminale</button>
+        <button id="open-settings" type="button">Impostazioni</button>
+        <button id="open-explorer" type="button">Esplora file</button>
+        <button id="open-speed" type="button">VFS Speed</button>
+        <button id="open-fsmove" type="button">FSmove</button>
+      </nav>
       <div id="pacos-tasks" role="group" aria-label="Finestre aperte"></div>
+      <div id="pacos-window-menu" role="menu" aria-label="Azioni finestra" hidden>
+        <button type="button" role="menuitem" data-window-action="minimize">Riduci a icona</button>
+        <button type="button" role="menuitem" data-window-action="restore">Ripristina</button>
+        <button type="button" role="menuitem" data-window-action="maximize">Ingrandisci</button>
+        <button type="button" role="menuitem" data-window-action="close">Chiudi</button>
+      </div>
       <span id="service-status" class="service-status" role="status" data-state="starting">Avvio VFS…</span>
       <time id="pacos-clock" aria-label="Ora locale"></time>
     </header>
   </main>
+
+  <template id="fsmove-template">
+    <section class="fsmove" aria-label="FSmove" tabindex="-1">
+      <form class="fsmove-paths" hidden>
+        <label>Sorgente
+          <input name="source" placeholder="/work/cartella" required>
+        </label>
+        <button type="button" data-pick="source">Seleziona sorgente</button>
+        <label>Destinazione
+          <input name="destination" placeholder="/documenti/cartella" required>
+        </label>
+        <button type="button" data-pick="destination">Seleziona destinazione</button>
+      </form>
+      <section class="fsmove-resume" aria-label="Copia salvata" hidden>
+        <p data-move-paths></p>
+        <div class="inline">
+          <button type="button" class="primary" data-move-resume>Continua copia</button>
+          <button type="button" data-move-discard>Interrompi copia</button>
+        </div>
+      </section>
+      <div class="fsmove-dashboard" hidden>
+        <div class="speed-heading">
+          <p data-move-current></p>
+          <output data-move-percent></output>
+        </div>
+        <progress aria-label="Avanzamento della copia" max="1"></progress>
+        <dl class="fsmove-counts">
+          <div><dt>Cartelle</dt><dd data-move-dirs></dd></div>
+          <div><dt>File</dt><dd data-move-files></dd></div>
+          <div><dt>Dati</dt><dd data-move-bytes></dd></div>
+        </dl>
+        <p data-move-skipped hidden></p>
+      </div>
+      <div class="fsmove-conflict" aria-label="Conflitto a destinazione" hidden>
+        <p></p>
+        <div class="inline">
+          <button type="button" value="skip">Salta</button>
+          <button type="button" value="rename">Rinomina copia</button>
+          <button type="button" value="overwrite">Sovrascrivi</button>
+        </div>
+      </div>
+      <p class="fsmove-status" role="status" aria-live="polite"></p>
+      <div class="fsmove-controls inline" hidden>
+        <button type="button" class="primary" data-move-start>Start</button>
+        <button type="button" data-move-pause>Pausa</button>
+        <button type="button" data-move-stop>Stop</button>
+      </div>
+      <dialog class="fsmove-picker" aria-label="Selezione cartella VFS">
+        <h2></h2>
+        <nav class="fsmove-tree" aria-label="Albero delle cartelle VFS"></nav>
+        <p class="fsmove-selected"></p>
+        <form class="fsmove-new-folder" hidden>
+          <label>Nome <input name="folder" required></label>
+          <button type="submit">Crea</button>
+        </form>
+        <p class="fsmove-picker-status" role="status"></p>
+        <div class="inline dialog-actions">
+          <button type="button" data-picker="new">Nuovo folder</button>
+          <button type="button" data-picker="cancel">Annulla</button>
+          <button type="button" data-picker="select" class="primary">Seleziona</button>
+        </div>
+      </dialog>
+    </section>
+  </template>
 
   <template id="explorer-template">
     <section class="file-explorer" aria-label="Esplora file">

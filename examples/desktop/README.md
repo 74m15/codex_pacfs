@@ -10,11 +10,12 @@ pagina padre. [PyTerm](https://github.com/74m15/pyscript-python-terminal) · [Wi
 - [Uso del desktop](#uso-del-desktop)
 - [Esplora file](#esplora-file)
 - [VFS Speed](#vfs-speed)
+- [FSmove](#fsmove)
 - [Configurazione del VFS](#configurazione-del-vfs)
 - [Google Drive e OneDrive](#google-drive-e-onedrive)
 - [Struttura dell'esempio](#struttura-dellesempio)
 - [Risoluzione dei problemi](#risoluzione-dei-problemi)
-- [Aggiungere icone e programmi](estensione.md)
+- [Aggiungere applicazioni e programmi](estensione.md)
 
 ## Preparazione e avvio
 
@@ -74,15 +75,16 @@ condivisa. Il fallback mostra `MessagePort (JSPI)`.
 
 ## Uso del desktop
 
-Le icone **Terminale**, **Impostazioni**, **Esplora file** e **VFS Speed**
-si aprono con un clic o un tocco. Restano fisse e seguono l'ordine verticale
-per colonna.
-Le finestre possono coprire le icone e, se massimizzate, occupano tutta
-l'area sotto la barra superiore. Il pulsante **PacOS**, con la miniatura
-dell'insieme di Mandelbrot, apre il menu delle applicazioni. La barra
-mostra le finestre aperte e l'ora locale in formato 24 ore. Seleziona un
-pulsante per richiamare la finestra e riprendere a usarla. Ogni avvio di
-**Terminale** apre una nuova finestra numerata.
+Apri **PacOS** dalla barra superiore per avviare **Terminale**,
+**Impostazioni**, **Esplora file**, **VFS Speed** o **FSmove**.
+Le finestre massimizzate occupano l'area sotto la barra. Seleziona il
+pulsante di una finestra aperta per richiamarla e darle il focus. Ogni
+avvio di **Terminale** apre una nuova finestra numerata.
+
+Con il tasto destro, un tocco lungo o **Maiusc+F10** sul pulsante della
+finestra, apri il menu **Riduci a icona**, **Ripristina**, **Ingrandisci**
+e **Chiudi**. **Ripristina** riporta la finestra alla posizione e alle
+dimensioni normali. L'orologio usa l'ora locale in formato 24 ore.
 
 ### Sfondo
 
@@ -161,7 +163,7 @@ Le cartelle e i file completati prima di un errore restano disponibili.
 
 ## VFS Speed
 
-Apri **VFS Speed** dall'icona del tachimetro o dal menu **PacOS**. Scegli
+Apri **PacOS → VFS Speed**. Scegli
 20, 50, 100, 200, 500 o 1.000 ripetizioni **per ramo** e premi **Start**.
 L'app parte da 20 ripetizioni e misura `/work` e `/documenti` in sequenza.
 Richiede che entrambi i rami siano disponibili in scrittura, con radice
@@ -221,6 +223,41 @@ run("/tmp/vfs-speed.zip", "--mode", "projection", "--iterations", "50")
 
 Se il terminale usa SharedArrayBuffer in un browser senza JSPI, avvia il
 programma con `await run(...)`.
+
+## FSmove
+
+Apri **PacOS → FSmove** per copiare il contenuto di una cartella VFS in
+un'altra. Indica i due percorsi assoluti o apri i selettori dell'albero.
+Nella selezione della destinazione, **Nuovo folder** crea una
+sottocartella della cartella evidenziata. La destinazione deve trovarsi
+fuori dalla sorgente.
+
+**Start** visita la sorgente, registra metadati e percorsi in
+`/documenti/FSmove` e avvia la copia a blocchi. Il cruscotto mostra
+l'elemento corrente, l'avanzamento e i conteggi di cartelle, file e dati
+copiati, mancanti o saltati. Lo stato viene aggiornato dopo ogni elemento.
+Quando una cartella esiste già a destinazione, FSmove ne riusa il
+contenuto come destinazione per i suoi figli. Per gli altri conflitti
+puoi scegliere **Salta**, **Rinomina copia** o **Sovrascrivi**. La
+sovrascrittura è disponibile per file con versione sui backend in
+memoria e IndexedDB, che possono verificare la versione al salvataggio.
+Se la sorgente cambia rispetto ai metadati registrati, l'app sospende la
+copia e mostra il percorso.
+
+- **Pausa** o la chiusura della finestra scartano il trasferimento
+  parziale e conservano il checkpoint. Riaprendo FSmove puoi scegliere
+  **Continua copia** o **Interrompi copia**.
+- **Stop** scarta il trasferimento parziale, cancella il database della
+  copia e torna al setup. I file e le cartelle già completati restano
+  disponibili. Se il salvataggio di un file è già in corso, viene
+  atteso il suo esito prima della pulizia.
+
+FSmove apre un solo lavoro alla volta tra le schede della stessa origine.
+Richiede l'accesso in lettura e scrittura alla radice `/` e un mount
+scrivibile su `/documenti` per l'inventario. Il mount IndexedDB
+predefinito conserva il database tra i lanci. Per riprendere dopo il
+riavvio del servizio anche sorgente e destinazione devono essere ancora
+disponibili. Il mount in memoria `/work` vive quanto il servizio VFS.
 
 ## Configurazione del VFS
 
@@ -295,14 +332,16 @@ del desktop. [Guida SSO di PyTerm](https://github.com/74m15/pyscript-python-term
 
 | File | Responsabilità |
 | --- | --- |
-| [index.html](index.html) | Icone, schede di configurazione e dialogo OAuth. |
-| [desktop.css](desktop.css) | Aspetto del desktop, griglia delle icone e stile delle finestre. |
+| [index.html](index.html) | Menu, schermate delle applicazioni e dialoghi. |
+| [desktop.css](desktop.css) | Aspetto del desktop, della barra e delle finestre. |
 | [desktop.mjs](desktop.mjs) | Avvio del servizio, preferenze, mount, finestre e connessione con l'iframe. |
-| [taskbar.mjs](taskbar.mjs) | Menu PacOS, orologio, pulsanti delle finestre e ripristino del focus. |
+| [taskbar.mjs](taskbar.mjs) | Menu PacOS, orologio, pulsanti e azioni delle finestre, ripristino del focus. |
 | [explorer.mjs](explorer.mjs) | Albero, viste, selezione, proprietà e anteprime. |
 | [explorer-transfers.mjs](explorer-transfers.mjs) | Trasferimenti a blocchi e gestione ZIP con zip.js. |
 | [speed-dashboard.mjs](speed-dashboard.mjs) | Controlli e cruscotti di VFS Speed. |
 | [speed-benchmark.mjs](speed-benchmark.mjs) | Carichi di prova, misure e pulizia dei campioni nel VFS. |
+| [fsmove-ui.mjs](fsmove-ui.mjs) | Selettori delle cartelle, cruscotto e azioni di FSmove. |
+| [fsmove.mjs](fsmove.mjs) | Inventario, checkpoint, copia a blocchi e gestione dei conflitti. |
 | [vfs_speed.py](vfs_speed.py) | Benchmark VT100 di PyTerm sulla proiezione `/virtual`. |
 | [terminal-bridge.mjs](terminal-bridge.mjs) | Richiede al desktop una porta dati e una porta SSO quando PyTerm avvia o riavvia Python. |
 | [auth.mjs](auth.mjs) e [auth-worker.mjs](auth-worker.mjs) | Sessione OAuth della pagina e accesso ai token da `pyterm.sso`. |

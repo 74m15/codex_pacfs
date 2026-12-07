@@ -1,9 +1,9 @@
 # Estendere il desktop pacfs
 
-Un'**icona del desktop** apre una finestra. Un **programma PyTerm** è uno
-script Python eseguito dentro la finestra del terminale. Puoi aggiungere
-programmi senza modificare le icone, usare un'icona per aprire un programma
-specifico o aprire una finestra indipendente.
+Il **menu PacOS** avvia le applicazioni del desktop. Un **programma
+PyTerm** è uno script Python eseguito dentro una finestra del terminale.
+Puoi pubblicarlo nel catalogo PyTerm, aprirlo direttamente dal menu PacOS
+o creare una finestra per un'applicazione web.
 
 I passaggi seguenti si applicano ai sorgenti in `examples/desktop/`.
 I file generati in `dist/desktop/` vengono ricreati da
@@ -103,84 +103,48 @@ leggibile da IndexedDB. Un catalogo caricato da un'altra origine richiede
 CORS e PyTerm può chiedere conferma prima di avviarne automaticamente un
 programma.
 
-## 3. Aggiungere un'icona che avvia Note VFS
+## 3. Avviare Note VFS dal menu PacOS
 
-In [index.html](index.html), dentro `<nav class="launchers">`, aggiungi un
-pulsante dopo le icone esistenti. Usa le classi del desktop per mantenere
-dimensioni, ordine e comportamento da tastiera e touch.
+In [index.html](index.html), dentro il menu con ID `pacos-menu`, aggiungi
+una voce testuale:
 
 ```html
-<button class="launcher" id="open-notes" type="button">
-  <span class="app-icon terminal-icon" aria-hidden="true">N</span>
-  <span class="app-name">Note VFS</span>
-</button>
+<button id="open-notes" type="button">Note VFS</button>
 ```
 
-La griglia in [desktop.css](desktop.css) assegna le righe fisse della
-colonna. Il nuovo pulsante apre la colonna seguente quando la prima è piena.
-
-In [desktop.mjs](desktop.mjs), estendi la firma di `terminal()` in modo
-che accetti un catalogo, un programma, una didascalia e il pulsante da
-usare per l'icona nella barra. All'inizio della funzione usa:
+Nel ramo finale di [desktop.mjs](desktop.mjs), accanto alle chiamate
+`taskbar.bindLauncher()`, registra il pulsante:
 
 ```javascript
-function terminal({
-  catalog,
-  program,
-  title = "Terminale",
-  launcher = terminalLauncher,
-} = {}) {
-  // Mantieni qui la creazione dell'iframe, di view e di WinBox.
-}
-```
-
-Usa `title + " " + number` come primo argomento di `windowOptions()` e
-passa `launcher` a `taskbar.open()`. Alla fine di `terminal()`,
-sostituisci l'assegnazione a `frame.src` con:
-
-```javascript
-const url = new URL("index.html", terminalURL);
-url.searchParams.set("pacfs", "1");
-if (catalog) url.searchParams.set("programs", catalog);
-if (program) url.searchParams.set("program", program);
-frame.src = url.href;
-```
-
-Nel ramo finale che registra i click quando WinBox è disponibile, usa:
-
-```javascript
-taskbar.bindLauncher(terminalLauncher, () => terminal());
-
 const notes = document.querySelector("#open-notes");
 taskbar.bindLauncher(notes, () => terminal({
   catalog: new URL("./programmi/index.json", import.meta.url).href,
   program: "note",
   title: "Note VFS",
-  launcher: notes,
 }));
 ```
 
-Il parametro `pacfs=1` attiva il collegamento al desktop. `programs`
-indica l'elenco, mentre `program` indica quale voce avviare quando Python è
-pronto. PyTerm mostra quindi il prompt `note>` già collegato a
-`/virtual`.
-
-L'icona apre una nuova finestra PyTerm per Note VFS. Puoi anche lanciarlo
-dal menu **Programs** di una finestra esistente.
+`terminal()` apre una finestra PyTerm e le consegna l'export VFS.
+`catalog` indica l'elenco dei programmi e `program` indica la voce da
+avviare. PyTerm mostra il prompt `note>` collegato a `/virtual`.
 
 ## 4. Aprire una finestra indipendente
 
-Per aggiungere un'app senza Python, usa lo stesso schema del pulsante
-`launcher` e registralo con `taskbar.bindLauncher()`. La registrazione
-aggiunge l'icona e il nome al menu PacOS. Apri la finestra con
-`taskbar.open()` per ottenere il pulsante della finestra nella barra e
-ripristinare il focus quando viene selezionato:
+Aggiungi al menu una voce con ID `open-about`. In `desktop.mjs` usa
+`taskbar.open()` per ottenere una finestra WinBox con pulsante sulla
+barra e menu contestuale. Usa `focus` per scegliere il controllo da
+attivare e `onclose` per rilasciare le risorse dell'applicazione.
 
 ```javascript
 let aboutWindow;
 
-function openAbout(launcher) {
-  if (aboutWindow) { aboutWindow.focus(); return; }
+function openAbout() {
+  if (aboutWindow) {
+    if (aboutWindow.min) aboutWindow.restore();
+    aboutWindow.focus();
+    aboutWindow.body.querySelector("section").focus();
+    return;
+  }
   const panel = document.createElement("section");
   panel.className = "settings";
   panel.tabIndex = -1;
@@ -189,27 +153,22 @@ function openAbout(launcher) {
   panel.append(text);
 
   aboutWindow = taskbar.open(windowOptions("Informazioni", panel, 420, 230), {
-    launcher,
     focus() { panel.focus(); },
-    onclose() {
-      aboutWindow = null;
-    },
+    onclose() { aboutWindow = null; },
   });
+  panel.focus();
 }
 ```
 
-Se il nuovo pulsante ha ID `open-about`, aggiungi queste righe allo
-stesso ramo di inizializzazione usato da **Terminale** e **Impostazioni**:
+Nel ramo di inizializzazione registra la nuova voce:
 
 ```javascript
-const about = document.querySelector("#open-about");
-taskbar.bindLauncher(about, () => openAbout(about));
+taskbar.bindLauncher(document.querySelector("#open-about"), openAbout);
 ```
 
 Per una pagina web usa un iframe con un `title` descrittivo e passalo come
 nodo a `windowOptions()`. Mantieni una variabile e una callback di
-chiusura separate per ogni applicazione. Le finestre che lavorano soltanto
-con il DOM possono usare questa integrazione direttamente.
+chiusura separate per ogni applicazione.
 
 ### Connettere una nuova app al VFS
 

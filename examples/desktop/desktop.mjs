@@ -4,6 +4,8 @@ import {desktopAuth} from "./auth.mjs";
 import {desktopTaskbar} from "./taskbar.mjs";
 import {benchmarkVFS} from "./speed-benchmark.mjs";
 import {speedDashboard} from "./speed-dashboard.mjs";
+import {within} from "./fsmove.mjs";
+import {moveDashboard} from "./fsmove-ui.mjs";
 
 const params = new URLSearchParams(location.search);
 let wheelURL;
@@ -70,13 +72,16 @@ const terminalLauncher = document.querySelector("#open-terminal");
 const settingsLauncher = document.querySelector("#open-settings");
 const explorerLauncher = document.querySelector("#open-explorer");
 const speedLauncher = document.querySelector("#open-speed");
+const moveLauncher = document.querySelector("#open-fsmove");
 const taskbar = desktopTaskbar();
 const terminals = new Map();
 let terminalNumber = 0;
 let admin, startup, settingsWindow, explorerWindow, speedWindow, speedRun;
+let moveWindow, moveClose;
 let state = "starting";
 let detail = "";
 let busy = false;
+let stopping = false;
 let tabIdPromise;
 const directoryHandles = new Map();
 
@@ -150,12 +155,13 @@ function renderCommunication() {
 }
 
 function updateControls() {
+  moveLauncher.disabled = stopping || Boolean(moveClose);
   const panel = settingsWindow?.panel;
   if (!panel) return;
   panel.querySelector("#vfs-start").disabled = busy || state === "starting" || state === "ready";
   panel.querySelector("#vfs-stop").disabled = busy || state !== "ready";
   for (const button of panel.querySelectorAll("#vfs-mount-form button, #vfs-mounts button")) {
-    button.disabled = busy || Boolean(speedRun) || state !== "ready";
+    button.disabled = busy || Boolean(speedRun || moveWindow?.ui.running || moveClose) || state !== "ready";
   }
 }
 
@@ -230,13 +236,17 @@ async function release(session) {
 async function stopService() {
   const client = admin;
   if (!client) return;
+  stopping = true;
   terminalLauncher.disabled = true;
   explorerLauncher.disabled = true;
   speedLauncher.disabled = true;
+  moveLauncher.disabled = true;
   try {
     speedWindow?.ui.stop();
     await speedRun;
     speedWindow?.box.close();
+    moveWindow?.box.close();
+    await moveClose;
     for (const {box} of terminals.values()) box.close();
     explorerWindow?.box.close();
     await client.stop();
@@ -244,9 +254,11 @@ async function stopService() {
     showState("stopped");
     await renderMounts();
   } finally {
+    stopping = false;
     terminalLauncher.disabled = false;
     explorerLauncher.disabled = false;
     speedLauncher.disabled = false;
+    moveLauncher.disabled = false;
   }
 }
 
@@ -474,7 +486,7 @@ function configureVFS(panel) {
       preferences.exportRoot = absolute(root.value);
       preferences.exportReadOnly = readonly.checked;
       persist();
-      feedback(feedbackNode, terminals.size || explorerWindow || speedRun ?
+      feedback(feedbackNode, terminals.size || explorerWindow || speedRun || moveWindow ?
         "L’accesso verrà applicato alle prossime connessioni." : "Accesso salvato.");
     } catch (error) { feedback(feedbackNode, error.message, true); }
   };
@@ -508,7 +520,7 @@ function settings() {
   const panel = document.querySelector("#settings-template").content.firstElementChild.cloneNode(true);
   const focus = () => panel.querySelector('[aria-selected="true"]').focus();
   const box = taskbar.open(windowOptions("Impostazioni", panel, 592, 625), {
-    launcher: settingsLauncher, focus, onclose() { settingsWindow = null; },
+    focus, onclose() { settingsWindow = null; },
   });
   settingsWindow = {panel, box};
   configureTabs(panel);
@@ -517,17 +529,16 @@ function settings() {
   focus();
 }
 
-function terminal() {
+function terminal({catalog, program, title = "Terminale"} = {}) {
   const number = ++terminalNumber;
   const frame = Object.assign(document.createElement("iframe"), {
-    title: "Terminale PyTerm " + number, className: "terminal-frame",
+    title: title + " " + number, className: "terminal-frame",
   });
-  const options = windowOptions("Terminale " + number, frame, 1000, 660);
+  const options = windowOptions(title + " " + number, frame, 1000, 660);
   options.y = Math.min(options.y + 24 * (terminals.size % 4), innerHeight - options.height);
   let source;
   const view = {generation: 0, session: null};
   view.box = taskbar.open(options, {
-    launcher: terminalLauncher,
     focus() {
       frame.contentWindow?.focus();
       frame.contentDocument?.querySelector("#cmd")?.focus({preventScroll: true});
@@ -542,7 +553,10 @@ function terminal() {
   });
   source = frame.contentWindow;
   terminals.set(source, view);
-  frame.src = new URL("index.html?pacfs=1", terminalURL).href;
+  const url = new URL("index.html?pacfs=1", terminalURL);
+  if (catalog) url.searchParams.set("programs", catalog);
+  if (program) url.searchParams.set("program", program);
+  frame.src = url.href;
 }
 
 function explorer(fileExplorer) {
@@ -559,7 +573,7 @@ function explorer(fileExplorer) {
   const ui = fileExplorer(panel, {readOnly});
   const view = {ui};
   view.box = taskbar.open(windowOptions("Esplora file", panel, 1080, 680), {
-    launcher: explorerLauncher, focus: ui.focus,
+    focus: ui.focus,
     onclose() {
       explorerWindow = null;
       ui.close();
@@ -635,13 +649,89 @@ function speed() {
   const panel = document.querySelector("#speed-template").content.firstElementChild.cloneNode(true);
   const ui = speedDashboard(panel, runSpeed);
   const box = taskbar.open(windowOptions("VFS Speed", panel, 650, 435), {
-    launcher: speedLauncher, focus: ui.focus,
+    focus: ui.focus,
     onclose() {
       ui.close();
       speedWindow = null;
     },
   });
   speedWindow = {ui, box};
+  ui.focus();
+}
+
+function mountAt(path) {
+  return preferences.mounts.filter(mount => within(path, mount.path))
+    .sort((a, b) => b.path.length - a.path.length)[0];
+}
+
+function checkMoveMounts(source, destination) {
+  const target = mountAt(destination);
+  if (!target || target.readOnly) throw new Error("Scegli una destinazione in un mount scrivibile.");
+  function locations(path) {
+    const root = mountAt(path);
+    const entries = preferences.mounts.filter(mount => mount !== root && within(mount.path, path))
+      .map(mount => [mount, "/"]);
+    if (root) entries.push([root, path.slice(root.path === "/" ? 0 : root.path.length) || "/"]);
+    return entries.flatMap(([mount, relative]) => {
+      if (["indexeddb", "private"].includes(mount.type)) {
+        return [[mount.path, JSON.stringify([mount.type, mount.source || mount.path]), relative]];
+      }
+      if (["google", "microsoft"].includes(mount.type)) {
+        return [[mount.path, JSON.stringify([mount.type, mount.source || "root"]), relative]];
+      }
+      return [];
+    });
+  }
+  const targets = locations(destination);
+  if (locations(source).some(([mount, backend, path]) => targets.some(([otherMount, other, targetPath]) =>
+    mount !== otherMount && backend === other && (within(path, targetPath) || within(targetPath, path))))) {
+    throw new Error("I due rami puntano alla stessa area di un backend montato più volte.");
+  }
+}
+
+function openMove() {
+  if (moveWindow) {
+    if (moveWindow.box.min) moveWindow.box.restore();
+    moveWindow.box.focus();
+    moveWindow.ui.focus();
+    return;
+  }
+  if (moveClose) return;
+  const panel = document.querySelector("#fsmove-template").content.firstElementChild.cloneNode(true);
+  const ui = moveDashboard(panel, {
+    onActivity: updateControls,
+    checkMounts: checkMoveMounts,
+    canOverwrite: path => ["local", "indexeddb", "private"].includes(mountAt(path)?.type),
+    async connect() {
+      if (preferences.exportRoot !== "/" || preferences.exportReadOnly) {
+        throw new Error("FSmove richiede la radice / in lettura e scrittura in Impostazioni → Servizio VFS.");
+      }
+      const client = await startService();
+      const exportName = "fsmove:" + crypto.randomUUID();
+      const session = {client, exportName};
+      try {
+        await client.request("create_export", {name: exportName, root: "/"});
+        session.connection = await client.connect(exportName);
+        const peer = new Peer(session.connection.port);
+        return {peer, close() { peer.close(); return release(session); }};
+      } catch (error) {
+        await release(session);
+        throw error;
+      }
+    },
+  });
+  const box = taskbar.open(windowOptions("FSmove", panel, 650, 485), {
+    focus: ui.focus,
+    onclose() {
+      moveWindow = null;
+      moveClose = ui.close().finally(() => {
+        moveClose = null;
+        updateControls();
+      });
+      updateControls();
+    },
+  });
+  moveWindow = {ui, box};
   ui.focus();
 }
 
@@ -715,5 +805,6 @@ if (typeof WinBox !== "function") {
     });
   });
   taskbar.bindLauncher(speedLauncher, speed);
+  taskbar.bindLauncher(moveLauncher, openMove);
   void startService().catch(() => {});
 }
