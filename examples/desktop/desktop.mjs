@@ -4,7 +4,6 @@ import {desktopAuth} from "./auth.mjs";
 import {desktopTaskbar} from "./taskbar.mjs";
 import {benchmarkVFS} from "./speed-benchmark.mjs";
 import {speedDashboard} from "./speed-dashboard.mjs";
-import {within} from "./fsmove.mjs";
 import {moveDashboard} from "./fsmove-ui.mjs";
 
 const params = new URLSearchParams(location.search);
@@ -659,36 +658,6 @@ function speed() {
   ui.focus();
 }
 
-function mountAt(path) {
-  return preferences.mounts.filter(mount => within(path, mount.path))
-    .sort((a, b) => b.path.length - a.path.length)[0];
-}
-
-function checkMoveMounts(source, destination) {
-  const target = mountAt(destination);
-  if (!target || target.readOnly) throw new Error("Scegli una destinazione in un mount scrivibile.");
-  function locations(path) {
-    const root = mountAt(path);
-    const entries = preferences.mounts.filter(mount => mount !== root && within(mount.path, path))
-      .map(mount => [mount, "/"]);
-    if (root) entries.push([root, path.slice(root.path === "/" ? 0 : root.path.length) || "/"]);
-    return entries.flatMap(([mount, relative]) => {
-      if (["indexeddb", "private"].includes(mount.type)) {
-        return [[mount.path, JSON.stringify([mount.type, mount.source || mount.path]), relative]];
-      }
-      if (["google", "microsoft"].includes(mount.type)) {
-        return [[mount.path, JSON.stringify([mount.type, mount.source || "root"]), relative]];
-      }
-      return [];
-    });
-  }
-  const targets = locations(destination);
-  if (locations(source).some(([mount, backend, path]) => targets.some(([otherMount, other, targetPath]) =>
-    mount !== otherMount && backend === other && (within(path, targetPath) || within(targetPath, path))))) {
-    throw new Error("I due rami puntano alla stessa area di un backend montato più volte.");
-  }
-}
-
 function openMove() {
   if (moveWindow) {
     if (moveWindow.box.min) moveWindow.box.restore();
@@ -700,8 +669,7 @@ function openMove() {
   const panel = document.querySelector("#fsmove-template").content.firstElementChild.cloneNode(true);
   const ui = moveDashboard(panel, {
     onActivity: updateControls,
-    checkMounts: checkMoveMounts,
-    canOverwrite: path => ["local", "indexeddb", "private"].includes(mountAt(path)?.type),
+    getMounts: () => preferences.mounts,
     async connect() {
       if (preferences.exportRoot !== "/" || preferences.exportReadOnly) {
         throw new Error("FSmove richiede la radice / in lettura e scrittura in Impostazioni → Servizio VFS.");
@@ -712,8 +680,10 @@ function openMove() {
       try {
         await client.request("create_export", {name: exportName, root: "/"});
         session.connection = await client.connect(exportName);
+        session.directConnection = await client.connect(exportName);
         const peer = new Peer(session.connection.port);
-        return {peer, close() { peer.close(); return release(session); }};
+        return {peer, workerPort: session.directConnection.port,
+          close() { peer.close(); return release(session); }};
       } catch (error) {
         await release(session);
         throw error;

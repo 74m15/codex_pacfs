@@ -1,5 +1,6 @@
 import {childPath} from "./explorer-transfers.mjs";
-import {FSmove, moveDirectory, movePath, within} from "./fsmove.mjs";
+import {moveDirectory, movePath, within} from "./fsmove.mjs";
+import {moveWorker} from "./fsmove-client.mjs";
 
 const number = new Intl.NumberFormat("it-IT", {maximumFractionDigits: 1});
 const formatBytes = bytes => number.format(bytes / (bytes >= 1e9 ? 1e9 : 1e6)) +
@@ -155,7 +156,7 @@ function picker(panel, getPeer) {
   return {open, close() { if (dialog.open) dialog.close(); }};
 }
 
-export function moveDashboard(panel, {connect, onActivity, canOverwrite, checkMounts}) {
+export function moveDashboard(panel, {connect, onActivity, getMounts}) {
   const select = selector => panel.querySelector(selector);
   const control = key => select("[data-move-" + key + "]");
   const setup = select(".fsmove-paths");
@@ -168,8 +169,8 @@ export function moveDashboard(panel, {connect, onActivity, canOverwrite, checkMo
   const source = setup.elements.source;
   const destination = setup.elements.destination;
   const pick = picker(panel, () => peer);
-  let move, peer, active, controller, joining, lastCopy, refresh;
-  let closed = false, clearing = false, startupPrompt = false;
+  let worker, peer, job, active, joining, lastCopy;
+  let closed = false, clearing = false, startupPrompt = false, pausing = false, failed = false;
   let leave;
   const lifetime = new Promise(resolve => { leave = resolve; });
 
@@ -179,26 +180,35 @@ export function moveDashboard(panel, {connect, onActivity, canOverwrite, checkMo
     control("warning").hidden = !preparing;
   }
 
-  function renderTime() {
-    if (closed) return;
-    const {scan, copy} = move.elapsed();
+  function renderTime({scan, copy, uncertain = 0}) {
     control("scan-time").textContent = formatTime(scan);
     control("copy-time").textContent = formatTime(copy);
     control("total-time").textContent = formatTime(scan + copy);
+    control("timing-note").hidden = !uncertain;
+    control("timing-note").textContent = uncertain
+      ? "Tempo attivo stimato. Intervalli senza conferma del worker esclusi: " + uncertain + "."
+      : "";
     times.hidden = false;
+  }
+
+  function applySnapshot(reply) {
+    job = reply.job;
+    if (!closed && reply.timing) renderTime(reply.timing);
+    if (reply.error) throw new Error(reply.error);
+    return reply.result;
   }
 
   function update() {
     if (closed) return;
-    const ready = Boolean(move);
-    setup.hidden = !ready || startupPrompt || Boolean(move.job) || Boolean(active);
+    const ready = Boolean(worker) && !failed;
+    setup.hidden = !ready || startupPrompt || Boolean(job) || Boolean(active);
     prompt.hidden = !ready || !startupPrompt;
     controls.hidden = !ready || startupPrompt;
-    control("start").textContent = move?.job ? "Riprendi" : "Start";
+    control("start").textContent = job ? "Riprendi" : "Start";
     control("start").disabled = !ready || clearing || Boolean(active) ||
-      (!move.job && !(source.value.trim() && destination.value.trim()));
-    control("pause").disabled = !active || controller?.signal.aborted;
-    control("stop").disabled = clearing || (!active && !move?.job);
+      (!job && !(source.value.trim() && destination.value.trim()));
+    control("pause").disabled = !active || pausing;
+    control("stop").disabled = clearing || (!active && !job);
     control("resume").disabled = clearing;
     control("discard").disabled = clearing;
   }
@@ -239,35 +249,40 @@ export function moveDashboard(panel, {connect, onActivity, canOverwrite, checkMo
     }
   }
 
-  function resolveConflict({target, overwrite}, signal) {
-    signal.throwIfAborted();
+  function showConflict(pending) {
+    conflict.hidden = !pending;
+    conflict.onclick = null;
+    if (!pending) return;
+    const {id, target, overwrite} = pending;
     conflict.querySelector("p").textContent = "Esiste già " + target + ". Scegli come proseguire." +
       (overwrite ? "" : " Per questo elemento sono disponibili Salta e Rinomina copia.");
     conflict.querySelector('[value="overwrite"]').disabled = !overwrite;
-    conflict.hidden = false;
     conflict.querySelector("button").focus();
-    return new Promise((resolve, reject) => {
-      function finish() {
-        conflict.hidden = true;
-        conflict.onclick = null;
-        signal.removeEventListener("abort", cancel);
-      }
-      function cancel() { finish(); reject(signal.reason); }
-      conflict.onclick = ({target: button}) => {
-        if (!button.matches("button:not(:disabled)")) return;
-        finish();
-        resolve(button.value);
-      };
-      signal.addEventListener("abort", cancel, {once: true});
-    });
+    conflict.onclick = ({target: button}) => {
+      if (!button.matches("button:not(:disabled)")) return;
+      worker.send("choose", {conflict: id, choice: button.value});
+      conflict.onclick = null;
+    };
+  }
+
+  function receive(data) {
+    if (closed) return;
+    if (data.type === "progress") report(data.progress);
+    else if (data.type === "timing") renderTime(data.timing);
+    else if (data.type === "conflict") showConflict(data.conflict);
+    else if (data.type === "failure") {
+      failed = true;
+      showConflict(null);
+      message(data.error + " Riapri FSmove per riprendere dal checkpoint.", true);
+      update();
+    }
   }
 
   async function start() {
-    if (closed || clearing || active || !move) return;
+    if (closed || clearing || active || !worker || failed) return;
     startupPrompt = false;
-    controller = new AbortController();
-    const {signal} = controller;
-    if (move.job?.phase === "copy") {
+    pausing = false;
+    if (job?.phase === "copy") {
       message("Copia in corso…");
     } else {
       message("Preparazione della copia…", false, true);
@@ -275,44 +290,47 @@ export function moveDashboard(panel, {connect, onActivity, canOverwrite, checkMo
     }
     active = (async () => {
       try {
-        const result = await move.run(signal, resolveConflict, {source: source.value, destination: destination.value});
+        const result = applySnapshot(await worker.request("run", {
+          paths: {source: source.value, destination: destination.value}, mounts: getMounts(),
+        }));
+        if (result.paused) {
+          if (lastCopy && job?.phase === "copy") report({...lastCopy, job, current: "In pausa"});
+          if (!clearing) message("Copia in pausa. Puoi riprenderla da questa finestra o al prossimo avvio.");
+          return;
+        }
         message("Copia completata · " + result.done.files + " file e " + result.done.dirs + " cartelle.");
       } catch (error) {
-        if (lastCopy && move.job?.phase === "copy") {
-          report({...lastCopy, job: move.job, current: error === signal.reason ? "In pausa" : "Copia sospesa"});
-        }
-        if (error === signal.reason) {
-          if (!clearing) message("Copia in pausa. Puoi riprenderla da questa finestra o al prossimo avvio.");
-        } else message(error.message, true);
+        if (lastCopy && job?.phase === "copy") report({...lastCopy, job, current: "Copia sospesa"});
+        if (!failed) message(error.message, true);
       }
     })();
-    renderTime();
-    refresh = setInterval(renderTime, 100);
     onActivity();
     update();
     await active;
-    clearInterval(refresh);
-    renderTime();
     active = null;
     onActivity();
     update();
   }
 
   function pause() {
-    controller?.abort();
+    if (active) {
+      pausing = true;
+      worker.send("pause");
+    }
     update();
   }
 
   async function discard() {
-    if (clearing || closed) return;
+    if (clearing || closed || failed) return;
     clearing = true;
     pause();
     message("Interruzione della copia…");
     joining = (async () => {
       try {
         await active;
-        await move.load();
-        await move.discard();
+        const reply = await worker.request("discard");
+        if (reply.error) throw new Error(reply.error);
+        job = reply.job;
         startupPrompt = false;
         dashboard.hidden = true;
         message("Copia interrotta. Puoi configurare una nuova copia.");
@@ -348,16 +366,17 @@ export function moveDashboard(panel, {connect, onActivity, canOverwrite, checkMo
       try {
         if (closed) return;
         peer = session.peer;
-        const copy = new FSmove(peer, {report, canOverwrite, checkMounts});
-        const job = await copy.load();
+        worker = moveWorker(session.workerPort, receive);
+        const initial = await worker.ready;
         if (closed) return;
-        move = copy;
+        applySnapshot(initial);
         if (job) {
           source.value = job.source;
           destination.value = job.destination;
           startupPrompt = true;
           control("paths").textContent = "Copia salvata da " + job.source + " a " + job.destination + ".";
-          renderTime();
+        } else {
+          times.hidden = true;
         }
         message("");
         update();
@@ -365,7 +384,10 @@ export function moveDashboard(panel, {connect, onActivity, canOverwrite, checkMo
         await lifetime;
         await active;
         await joining;
-      } finally { await session.close(); }
+      } finally {
+        worker?.close();
+        await session.close();
+      }
     });
   }
 
@@ -375,8 +397,7 @@ export function moveDashboard(panel, {connect, onActivity, canOverwrite, checkMo
     get running() { return Boolean(active) || clearing; },
     close() {
       closed = true;
-      clearInterval(refresh);
-      controller?.abort();
+      worker?.send("pause");
       pick.close();
       leave();
       return connection;

@@ -1,9 +1,11 @@
 import {encodeBytes} from "../../pacfs/browser/rpc.mjs";
 import {childPath} from "./explorer-transfers.mjs";
+import {MoveClock} from "./fsmove-clock.mjs";
 
 export const moveDirectory = "/documenti/FSmove";
 const checkpoint = childPath(moveDirectory, ".pacfs-copy.json");
 const inventoryPath = id => childPath(moveDirectory, ".pacfs-inventory-" + id + ".json");
+const scanPath = (id, index) => childPath(moveDirectory, ".pacfs-scan-" + id + "-" + index + ".json");
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const blockSize = 1024 * 1024;
@@ -55,7 +57,6 @@ async function removeIfPresent(peer, path) {
 }
 
 const emptyCounts = () => ({dirs: 0, files: 0, bytes: 0, unknown: 0});
-const emptyTiming = () => ({scan: 0, copy: 0});
 
 function countItem(counts, item) {
   if (item.kind === "directory") counts.dirs++;
@@ -93,18 +94,30 @@ function targetNames(entries) {
   });
 }
 
-async function listTree(peer, source, signal, report) {
+async function listTree(peer, job, signal, report, checkpointBatch) {
+  const {source, id, scanParts = 0} = job;
   const root = {path: source, children: []};
   const directories = [root];
   const counts = emptyCounts();
-  report({current: source, counts: {...counts}});
+  report({current: source, counts: job.total});
 
-  for (let offset = 0; offset < directories.length;) {
+  let part = 0;
+  for (let offset = 0; offset < directories.length; part++) {
     signal.throwIfAborted();
-    const batch = directories.slice(offset, offset + inventoryBatchSize);
-    const folders = batch.map(({path, item}) => ({path, entry_ids: item?.entryIds}));
-    const listings = folders.length === 1 ? [await peer.call("list", folders[0])]
-      : await peer.call("list_many", {folders});
+    const saved = part < scanParts;
+    let listings;
+    let batch;
+    if (saved) {
+      listings = JSON.parse(decoder.decode(await peer.readFile(scanPath(id, part))));
+      if (!Array.isArray(listings) || !listings.length || listings.length > directories.length - offset ||
+          listings.some(entries => !Array.isArray(entries))) throw new Error("Inventario parziale FSmove non valido.");
+      batch = directories.slice(offset, offset + listings.length);
+    } else {
+      batch = directories.slice(offset, offset + inventoryBatchSize);
+      const folders = batch.map(({path, item}) => ({path, entry_ids: item?.entryIds}));
+      listings = folders.length === 1 ? [await peer.call("list", folders[0])]
+        : await peer.call("list_many", {folders});
+    }
     signal.throwIfAborted();
 
     for (const [index, frame] of batch.entries()) {
@@ -130,9 +143,15 @@ async function listTree(peer, source, signal, report) {
         }
       }
     }
-    report({current: batch.at(-1).path, counts: {...counts}});
+    if (!saved) {
+      // The cursor is advanced only after the immutable batch has been saved.
+      await peer.writeFile(scanPath(id, part), encoder.encode(JSON.stringify(listings)));
+      await checkpointBatch(part + 1, {...counts});
+      report({current: batch.at(-1).path, counts: {...counts}});
+    }
     offset += batch.length;
   }
+  if (part < scanParts) throw new Error("Inventario parziale FSmove incompleto.");
 
   // The checkpoint uses depth-first order with contiguous subtrees for skips and renames.
   const items = [];
@@ -217,7 +236,9 @@ function validateJob(job) {
       movePath(job.source) !== job.source || movePath(job.destination) !== job.destination ||
       !Number.isSafeInteger(job.next) || job.next < 0 || !Array.isArray(job.redirects) ||
       ![job.total, job.done, job.skipped].every(validCounts) ||
-      (job.timing != null && ![job.timing.scan, job.timing.copy].every(value => Number.isFinite(value) && value >= 0))) {
+      (job.scanParts != null && (!Number.isSafeInteger(job.scanParts) || job.scanParts < 0)) ||
+      (job.timing != null && ![job.timing.scan, job.timing.copy, job.timing.uncertain ?? 0]
+        .every(value => Number.isFinite(value) && value >= 0))) {
     throw new Error("Il database di FSmove non è valido.");
   }
   checkRoots(job.source, job.destination);
@@ -258,25 +279,18 @@ function validateInventory(items, job) {
 }
 
 export class FSmove {
-  constructor(peer, {report, canOverwrite = () => false, checkMounts = () => {}}) {
+  constructor(peer, {report, canOverwrite = () => false, checkMounts = () => {}, clock = new MoveClock()}) {
     this.peer = peer;
     this.report = report;
     this.canOverwrite = canOverwrite;
     this.checkMounts = checkMounts;
     this.job = null;
-    this.timing = emptyTiming();
-    this.timer = null;
+    this.clock = clock;
+    this.running = false;
   }
 
   elapsed() {
-    const timing = {...this.timing};
-    if (this.timer?.started != null) timing[this.timer.phase] += performance.now() - this.timer.started;
-    return timing;
-  }
-
-  stopTimer() {
-    this.timing = this.elapsed();
-    this.timer = null;
+    return this.clock.elapsed();
   }
 
   async load() {
@@ -285,8 +299,8 @@ export class FSmove {
       if (error.name !== "FileNotFoundError") throw error;
       this.job = null;
     }
-    this.timing = this.job?.timing ?? emptyTiming();
     if (this.job?.phase === "discard") await this.discard();
+    this.clock.restore(this.job?.timing, this.running);
     return this.job;
   }
 
@@ -305,10 +319,10 @@ export class FSmove {
     const existing = await statIfPresent(this.peer, moveDirectory);
     if (!existing) await this.peer.call("mkdir", {path: moveDirectory});
     else if (existing.kind !== "directory") throw new Error(moveDirectory + " deve essere una cartella.");
-    if (!this.timer) this.timing = emptyTiming();
+    if (!this.running) this.clock.restore();
     const job = {format: 1, id: crypto.randomUUID(), source, destination, phase: "scan",
       next: 0, total: emptyCounts(), done: emptyCounts(), skipped: emptyCounts(),
-      redirects: [], pending: null, target: null, timing: this.elapsed()};
+      redirects: [], pending: null, target: null, scanParts: 0, timing: this.elapsed()};
     await this.peer.writeFile(checkpoint, encoder.encode(JSON.stringify(job)), {create_only: true});
     this.job = job;
   }
@@ -325,6 +339,10 @@ export class FSmove {
     if (!this.job) return;
     if (this.job.phase !== "discard") await this.save({...this.job, phase: "discard"});
     await removeIfPresent(this.peer, inventoryPath(this.job.id));
+    // The following uncommitted batch can be left behind if the worker is terminated.
+    for (let part = 0; part <= (this.job.scanParts ?? -1); part++) {
+      await removeIfPresent(this.peer, scanPath(this.job.id, part));
+    }
     await removeIfPresent(this.peer, checkpoint);
     this.job = null;
   }
@@ -399,26 +417,27 @@ export class FSmove {
   }
 
   async run(signal, resolveConflict, paths) {
-    if (this.timer) throw new Error("Una copia è già in corso.");
-    if (!this.job) this.timing = emptyTiming();
-    this.timer = {phase: this.job?.phase === "copy" ? "copy" : "scan", started: performance.now()};
+    if (this.running) throw new Error("Una copia è già in corso.");
+    this.running = true;
+    this.clock.restore();
+    this.clock.start(this.job?.phase === "copy" ? "copy" : "scan");
     try {
       if (!await this.load()) {
-        this.timer.phase = "scan";
+        this.clock.start("scan");
         if (!paths) throw new Error("Nessuna copia da avviare.");
         signal.throwIfAborted();
         await this.create(paths.source, paths.destination);
       }
-      this.timer.phase = this.job.phase;
+      this.clock.start(this.job.phase);
       const result = await this.runJob(signal, resolveConflict);
       return {...result, timing: this.elapsed()};
     } catch (error) {
-      this.timing = this.elapsed();
-      this.timer.started = null;
+      this.clock.stop();
       if (error === signal.reason && this.job && this.job.phase !== "discard") await this.save(this.job);
       throw error;
     } finally {
-      this.stopTimer();
+      this.clock.stop();
+      this.running = false;
     }
   }
 
@@ -429,15 +448,15 @@ export class FSmove {
     signal.throwIfAborted();
     let items;
     if (job.phase === "scan") {
-      items = validateInventory(await listTree(peer, job.source, signal, metrics => {
+      items = validateInventory(await listTree(peer, job, signal, metrics => {
         report({phase: "scan", job, ...metrics});
+      }, (scanParts, total) => {
+        return this.save({...this.job, scanParts, total});
       }), job);
       signal.throwIfAborted();
-      // The service stages the inventory write too, so a failed scan can be repeated.
       await peer.writeFile(inventoryPath(job.id), encoder.encode(JSON.stringify(items)));
-      await this.save({...job, phase: "copy", total: count(items)});
-      this.stopTimer();
-      this.timer = {phase: "copy", started: performance.now()};
+      await this.save({...this.job, phase: "copy", total: count(items)});
+      this.clock.start("copy");
     } else {
       items = validateInventory(JSON.parse(decoder.decode(await peer.readFile(inventoryPath(job.id)))), job);
     }
@@ -467,8 +486,10 @@ export class FSmove {
       if (existing && !(directory && existing.kind === "directory")) {
         const overwrite = !directory && existing.kind === "file" && existing.version != null &&
           this.canOverwrite(target);
+        this.clock.stop();
         const decision = await resolveConflict({target, overwrite}, signal);
         signal.throwIfAborted();
+        this.clock.start("copy");
         if (decision === "skip") {
           await this.advance(items, directory ? item.end : index + 1, {skip: true});
           continue;

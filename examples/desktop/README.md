@@ -240,7 +240,11 @@ l'inventario in `/documenti/FSmove`, inizia la copia a blocchi. Il
 cruscotto mostra l'elemento corrente, l'avanzamento e i conteggi di
 cartelle, file e dati copiati, mancanti o saltati. Lo stato viene
 aggiornato dopo ogni elemento. I tempi di preparazione, copia e totale
-si accumulano tra le riprese ed escludono il tempo in pausa.
+si accumulano tra le riprese. Il worker misura il tempo attivo, comprese
+le normali attese di I/O, ed esclude la pausa e l'attesa di una scelta
+su un conflitto. Le letture simultanee contano una volta sola. Se il
+worker rileva un intervallo di attività incerta, per esempio dopo uno
+standby, lo esclude e lo segnala nel cruscotto.
 Se più elementi nella stessa cartella sorgente hanno lo stesso nome, il
 primo lo conserva e gli altri ricevono un progressivo, per esempio
 `foto (1).jpg`, `foto (2).jpg` o `Album (1)`. Il progressivo evita i
@@ -255,11 +259,20 @@ copia e mostra il percorso.
 
 - **Pausa** o la chiusura della finestra scartano il trasferimento
   parziale e conservano il checkpoint. Riaprendo FSmove puoi scegliere
-  **Continua copia** o **Interrompi copia**.
+  **Continua copia** o **Interrompi copia**. Durante la preparazione, il
+  checkpoint conserva ogni gruppo di cartelle completato e permette di
+  ricostruire la coda. Durante la copia, conserva gli elementi completati.
 - **Stop** scarta il trasferimento parziale, cancella il database della
   copia e torna al setup. I file e le cartelle già completati restano
   disponibili. Se il salvataggio di un file è già in corso, viene
   atteso il suo esito prima della pulizia.
+
+FSmove esegue inventario e copia in un Web Worker, anche con la scheda
+in secondo piano. Il browser può sospendere o terminare il worker. Alla
+riapertura della scheda si riprende il lavoro e il tempo registrato
+all'ultimo checkpoint.
+Per far avanzare una copia a browser chiuso o durante lo standby serve
+un esecutore esterno, su un host che rimanga attivo.
 
 FSmove apre un solo lavoro alla volta tra le schede della stessa origine.
 Richiede l'accesso in lettura e scrittura alla radice `/` e un mount
@@ -350,6 +363,9 @@ del desktop. [Guida SSO di PyTerm](https://github.com/74m15/pyscript-python-term
 | [speed-dashboard.mjs](speed-dashboard.mjs) | Controlli e cruscotti di VFS Speed. |
 | [speed-benchmark.mjs](speed-benchmark.mjs) | Carichi di prova, misure e pulizia dei campioni nel VFS. |
 | [fsmove-ui.mjs](fsmove-ui.mjs) | Selettori delle cartelle, cruscotto e azioni di FSmove. |
+| [fsmove-worker.mjs](fsmove-worker.mjs) | Esecuzione di FSmove e comandi di pausa, ripresa e conflitto. |
+| [fsmove-client.mjs](fsmove-client.mjs) | Collegamento tra il cruscotto e il worker. |
+| [fsmove-clock.mjs](fsmove-clock.mjs) | Misura delle fasi attive e rilevamento degli intervalli incerti. |
 | [fsmove.mjs](fsmove.mjs) | Inventario, checkpoint, copia a blocchi e gestione dei conflitti. |
 | [vfs_speed.py](vfs_speed.py) | Benchmark VT100 di PyTerm sulla proiezione `/virtual`. |
 | [terminal-bridge.mjs](terminal-bridge.mjs) | Richiede al desktop una porta dati e una porta SSO quando PyTerm avvia o riavvia Python. |

@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {decodeBytes, FsError} from "../pacfs/browser/rpc.mjs";
 import {FSmove, moveDirectory} from "../examples/desktop/fsmove.mjs";
+import {MoveClock} from "../examples/desktop/fsmove-clock.mjs";
 
 const encode = value => new TextEncoder().encode(value);
 const decode = value => new TextDecoder().decode(value);
@@ -117,6 +118,57 @@ test("inventory reports running totals while reading up to fifteen folders per b
   assert.deepEqual(f.commits, folders.map(name => destination + "/" + name + "/data"));
 });
 
+test("resuming an interrupted inventory lists only folders without a saved batch", async () => {
+  const f = fixture();
+  for (let index = 0; index < 17; index++) {
+    f.directory(source + "/folder-" + index);
+    f.file(source + "/folder-" + index + "/data", String(index));
+  }
+  const batchHistory = [];
+  const call = f.peer.call;
+  f.peer.call = (method, params) => {
+    if (method === "list_many") {
+      batchHistory.push(params.folders.map(folder => folder.path));
+      if (batchHistory.length === 2) throw new Error("Worker interrupted during the last batch");
+    }
+    return call(method, params);
+  };
+  const copy = f.newCopy();
+  await assert.rejects(copy.run(signal(), unexpectedConflict, {source, destination}), /Worker interrupted/);
+  assert.equal(f.commits.length, 0);
+
+  const resumed = f.newCopy();
+  const job = await resumed.load();
+  assert.equal(job.scanParts, 2);
+  assert.equal(job.total.files, 15);
+  const result = await resumed.run(signal(), unexpectedConflict);
+  assert.equal(result.done.files, 17);
+  assert.deepEqual(batchHistory.map(batch => batch.length), [15, 2, 2]);
+  assert.deepEqual(batchHistory[1], batchHistory[2]);
+  assert.equal([...f.entries.keys()].filter(path => path.startsWith(moveDirectory + "/")).length, 0);
+});
+
+test("the active clock excludes suspended intervals and resumes measuring the current phase", () => {
+  let time = 0;
+  let wall = 0;
+  const clock = new MoveClock({now: () => time, wall: () => wall});
+  const advance = (active, elapsed = active) => { time += active; wall += elapsed; };
+  clock.start("scan");
+  advance(900);
+  assert.deepEqual(clock.elapsed(), {scan: 900, copy: 0, uncertain: 0});
+  advance(20 * 60_000);
+  assert.deepEqual(clock.elapsed(), {scan: 900, copy: 0, uncertain: 1});
+  advance(300);
+  clock.start("copy");
+  advance(0, 20 * 60_000);
+  advance(600, 0);
+  assert.deepEqual(clock.elapsed(), {scan: 1200, copy: 0, uncertain: 2});
+  advance(500);
+  clock.stop();
+  advance(20_000);
+  assert.deepEqual(clock.elapsed(), {scan: 1200, copy: 500, uncertain: 2});
+});
+
 test("timers retain preparation and active copy time across pause and resume", async t => {
   let time = 0;
   t.mock.method(performance, "now", () => time);
@@ -134,16 +186,29 @@ test("timers retain preparation and active copy time across pause and resume", a
   };
   const copy = f.newCopy();
   await assert.rejects(copy.run(controller.signal, unexpectedConflict, {source, destination}), {name: "AbortError"});
-  assert.deepEqual(copy.elapsed(), {scan: 250, copy: 500});
+  assert.deepEqual(copy.elapsed(), {scan: 250, copy: 500, uncertain: 0});
 
   time += 10_000;
   const resumed = f.newCopy();
   await resumed.load();
-  assert.deepEqual(resumed.elapsed(), {scan: 250, copy: 500});
+  assert.deepEqual(resumed.elapsed(), {scan: 250, copy: 500, uncertain: 0});
   f.peer.onWrite = () => { time += 350; };
   const result = await resumed.run(signal(), unexpectedConflict);
-  assert.deepEqual(result.timing, {scan: 250, copy: 850});
+  assert.deepEqual(result.timing, {scan: 250, copy: 850, uncertain: 0});
   assert.deepEqual(resumed.elapsed(), result.timing);
+});
+
+test("time spent waiting for a conflict decision is excluded", async t => {
+  let time = 0;
+  t.mock.method(performance, "now", () => time);
+  const f = fixture();
+  f.file(source + "/data", "new");
+  f.file(destination + "/data", "old");
+  const result = await f.newCopy().run(signal(), () => {
+    time += 60_000;
+    return "skip";
+  }, {source, destination});
+  assert.deepEqual(result.timing, {scan: 0, copy: 0, uncertain: 0});
 });
 
 test("copy merges folders and offers safe choices for file and folder name conflicts", async () => {
