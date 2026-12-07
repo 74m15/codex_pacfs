@@ -105,11 +105,14 @@ programma.
 
 ## 3. Avviare Note VFS dal menu PacOS
 
-In [index.html](index.html), dentro il menu con ID `pacos-menu`, aggiungi
-una voce testuale:
+In [index.html](index.html), aggiungi al menu `pacos-menu` un pulsante
+con il nome dell'applicazione e un'icona decorativa.
 
 ```html
-<button id="open-notes" type="button">Note VFS</button>
+<button id="open-notes" type="button">
+  <span class="app-icon" aria-hidden="true">N</span>
+  Note VFS
+</button>
 ```
 
 Nel ramo finale di [desktop.mjs](desktop.mjs), accanto alle chiamate
@@ -130,7 +133,8 @@ avviare. PyTerm mostra il prompt `note>` collegato a `/virtual`.
 
 ## 4. Aprire una finestra indipendente
 
-Aggiungi al menu una voce con ID `open-about`. In `desktop.mjs` usa
+Aggiungi al menu una voce con ID `open-about`, usando la stessa struttura
+per icona e nome. In `desktop.mjs` usa
 `taskbar.open()` per ottenere una finestra WinBox con pulsante sulla
 barra e menu contestuale. Usa `focus` per scegliere il controllo da
 attivare e `onclose` per rilasciare le risorse dell'applicazione.

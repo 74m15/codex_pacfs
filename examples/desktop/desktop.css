@@ -42,6 +42,29 @@ button:disabled { opacity: .5; cursor: default; }
 #pacos-window-menu { position: fixed; }
 :is(#pacos-menu, #pacos-window-menu) button { display: block; width: 100%; padding: .48rem .7rem; text-align: left; border: 0; border-radius: 5px; background: transparent; color: inherit; }
 :is(#pacos-menu, #pacos-window-menu) button:hover:not(:disabled) { background: #304954; }
+#pacos-menu button { display: flex; align-items: center; gap: .55rem; }
+#pacos-menu .app-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 23px;
+  aspect-ratio: 1;
+  border: 1px solid #ecf8ff65;
+  border-radius: 6px;
+  background: #293d54;
+  font-size: .79rem;
+  line-height: 1;
+}
+#pacos-menu .terminal-icon { background: linear-gradient(150deg, #304956, #12242e); color: #ade9d8; font-family: monospace; }
+#pacos-menu .settings-icon { background: linear-gradient(150deg, #7895ae, #39526a); color: #f0f7ff; font-size: .95rem; }
+#pacos-menu .explorer-icon { background: linear-gradient(150deg, #f8c369, #a86826); }
+.explorer-icon > span { position: relative; width: 62%; height: 45%; border-radius: 1px 2px 2px 2px; background: #ffe4ad; }
+.explorer-icon > span::before { content: ""; position: absolute; inset: -23% 46% 65% 0; border-radius: 2px 2px 0 0; background: inherit; }
+#pacos-menu .speed-icon { background: linear-gradient(150deg, #28776b, #142f40); color: #b9f1dc; }
+.speed-icon > span { position: relative; width: 66%; aspect-ratio: 1.16; border: 1px solid currentColor; border-bottom-color: transparent; border-radius: 50%; }
+.speed-icon > span::before { content: ""; position: absolute; width: 43%; height: 1px; left: 49%; top: 63%; background: currentColor; transform: rotate(-48deg); transform-origin: left center; }
+#pacos-menu .fsmove-icon { background: linear-gradient(150deg, #6b598c, #30254c); color: #f2e7ff; }
+.fsmove-icon > span { position: relative; top: 2px; left: 2px; width: 42%; height: 53%; border: 1px solid currentColor; border-radius: 2px; }
+.fsmove-icon > span::before { content: ""; position: absolute; inset: -4px 2px 2px -4px; border-top: 1px solid currentColor; border-left: 1px solid currentColor; border-radius: 2px 0 0 0; }
 #pacos-tasks { display: flex; gap: .35rem; min-width: 0; overflow-x: auto; scrollbar-width: thin; padding: 3px; }
 .task { flex: 0 0 auto; font-size: .8rem; touch-action: pan-x; user-select: none; -webkit-touch-callout: none; }
 .task:hover, .task[aria-pressed="true"] { background: #304954; border-color: #62867f; }

@@ -138,7 +138,7 @@ function picker(panel, getPeer) {
   };
   select.onclick = () => {
     field.value = current;
-    field.dispatchEvent(new Event("input"));
+    field.dispatchEvent(new Event("input", {bubbles: true}));
     dialog.close();
   };
   dialog.querySelector('[data-picker="cancel"]').onclick = () => dialog.close();

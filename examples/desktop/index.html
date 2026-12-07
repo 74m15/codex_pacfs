@@ -17,11 +17,26 @@
         <canvas width="48" height="48" aria-hidden="true"></canvas>PacOS
       </button>
       <nav id="pacos-menu" aria-label="Applicazioni PacOS" hidden>
-        <button id="open-terminal" type="button">Terminale</button>
-        <button id="open-settings" type="button">Impostazioni</button>
-        <button id="open-explorer" type="button">Esplora file</button>
-        <button id="open-speed" type="button">VFS Speed</button>
-        <button id="open-fsmove" type="button">FSmove</button>
+        <button id="open-terminal" type="button">
+          <span class="app-icon terminal-icon" aria-hidden="true">❯_</span>
+          Terminale
+        </button>
+        <button id="open-settings" type="button">
+          <span class="app-icon settings-icon" aria-hidden="true">⚙</span>
+          Impostazioni
+        </button>
+        <button id="open-explorer" type="button">
+          <span class="app-icon explorer-icon" aria-hidden="true"><span></span></span>
+          Esplora file
+        </button>
+        <button id="open-speed" type="button">
+          <span class="app-icon speed-icon" aria-hidden="true"><span></span></span>
+          VFS Speed
+        </button>
+        <button id="open-fsmove" type="button">
+          <span class="app-icon fsmove-icon" aria-hidden="true"><span></span></span>
+          FSmove
+        </button>
       </nav>
       <div id="pacos-tasks" role="group" aria-label="Finestre aperte"></div>
       <div id="pacos-window-menu" role="menu" aria-label="Azioni finestra" hidden>

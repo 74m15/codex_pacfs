@@ -77,6 +77,7 @@ condivisa. Il fallback mostra `MessagePort (JSPI)`.
 
 Apri **PacOS** dalla barra superiore per avviare **Terminale**,
 **Impostazioni**, **Esplora file**, **VFS Speed** o **FSmove**.
+Il menu Avvio mostra l'icona e il nome di ogni applicazione.
 Le finestre massimizzate occupano l'area sotto la barra. Seleziona il
 pulsante di una finestra aperta per richiamarla e darle il focus. Ogni
 avvio di **Terminale** apre una nuova finestra numerata.
