@@ -108,6 +108,7 @@ self.onmessage = async ({data}) => {
     switch (method) {
       case "init":
         copy = new FSmove(new Peer(data.port), {report, checkMounts,
+          isOneDrive: path => mountAt(path)?.type === "microsoft",
           canOverwrite: path => ["local", "indexeddb", "private"].includes(mountAt(path)?.type)});
         await copy.load();
         break;

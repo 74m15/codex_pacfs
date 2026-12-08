@@ -325,6 +325,66 @@ test("a legacy copy resumes with conversion enabled and obtains missing MIME fro
   assert.equal(result.log.convertGoogleApps, true);
 });
 
+test("OneDrive targets use compatible names for exports and nested folders without merging source collisions", async () => {
+  const f = fixture();
+  const title = "Noleggio Sociale: Il Confronto tra Alice e Bob";
+  f.file(source + "/" + title, "native");
+  f.entries.get(source + "/" + title).mime_type = "application/vnd.google-apps.document";
+  f.directory(source + "/Progetti:2026");
+  f.file(source + "/Progetti:2026/a%2Fb%5Cc.txt", "first");
+  f.directory(source + "/progetti_2026");
+  f.file(source + "/progetti_2026/note.txt", "second");
+  const read = f.peer.readChunks;
+  f.peer.readChunks = async function* (path, options) {
+    if (path === source + "/" + title) {
+      assert.ok(options.export_mime_type.endsWith("wordprocessingml.document"));
+      yield encode("office");
+    } else {
+      yield* read(path);
+    }
+  };
+  const copy = new FSmove(f.peer, {report() {}, isOneDrive: path => path.startsWith(destination + "/")});
+  await copy.run(signal(), unexpectedConflict, {source, destination});
+  for (const [name, content] of [["Noleggio Sociale_ Il Confronto tra Alice e Bob.docx", "office"],
+    ["Progetti_2026/a_b_c.txt", "first"], ["progetti_2026 (1)/note.txt", "second"]]) {
+    assert.equal(decode(f.entries.get(destination + "/" + name).data), content);
+  }
+});
+
+test("a failed OneDrive upload resumes from a legacy checkpoint with a compatible file name", async () => {
+  const f = fixture();
+  const raw = "Noleggio Sociale: Il Confronto";
+  const oldTarget = destination + "/" + raw + ".docx";
+  f.file(source + "/" + raw, "native");
+  const mimeType = "application/vnd.google-apps.document";
+  f.entries.get(source + "/" + raw).mime_type = mimeType;
+  f.file(destination + "/Done", "already copied");
+  const first = f.newCopy();
+  await first.create(source, destination);
+  const job = first.job;
+  const inventory = [{relative: "/Done", kind: "file", size: 14, version: null},
+    {relative: "/" + raw + ".docx", sourceRelative: "/" + raw, kind: "file", size: null, version: null, mimeType}];
+  await f.peer.writeFile(moveDirectory + "/.pacfs-inventory-" + job.id + ".json", encode(JSON.stringify(inventory)));
+  await f.peer.writeFile(checkpoint, encode(JSON.stringify({...job, phase: "copy", next: 1,
+    total: {dirs: 0, files: 2, bytes: 14, unknown: 1}, done: {dirs: 0, files: 1, bytes: 14, unknown: 0},
+    pending: {target: oldTarget, size: 6, fingerprint: "old-failed-upload"},
+  })));
+  const call = f.peer.call;
+  f.peer.call = (method, params) => {
+    assert.notEqual(params.path, oldTarget);
+    return call(method, params);
+  };
+  f.peer.readChunks = async function* (path, options) {
+    assert.equal(path, source + "/" + raw);
+    assert.ok(options.export_mime_type.endsWith("wordprocessingml.document"));
+    yield encode("office");
+  };
+  const resumed = new FSmove(f.peer, {report() {}, isOneDrive: path => path.startsWith(destination + "/")});
+  const result = await resumed.run(signal(), unexpectedConflict);
+  assert.deepEqual(f.commits, [destination + "/Noleggio Sociale_ Il Confronto.docx"]);
+  assert.equal(result.done.files, 2);
+});
+
 test("disabling conversion is saved explicitly and skips native files when resumed", async () => {
   const f = fixture();
   f.file(source + "/Report", "native");

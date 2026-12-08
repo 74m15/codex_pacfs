@@ -54,6 +54,21 @@ function checkTarget(path, job) {
   return path;
 }
 
+function oneDriveName(name, directory) {
+  // DriveBackend decodes one layer of escaped path components before calling Graph.
+  const raw = name.replace(/(?:%[\da-f]{2})+/gi, escapes => decoder.decode(
+    Uint8Array.from(escapes.match(/%[\da-f]{2}/gi), part => parseInt(part.slice(1), 16))));
+  let safe = raw.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/^ +| +$/g, "");
+  if (directory) safe = safe.replace(/[. ]+$/, "");
+  safe = safe.replace(/^~/, "_");
+  if (!safe || safe === "." || safe === "..") safe = "_";
+  return safe === raw ? name : safe.replaceAll("%", "%25");
+}
+
+function destinationName(parent, name, directory, isOneDrive) {
+  return isOneDrive(childPath(parent, name)) ? oneDriveName(name, directory) : name;
+}
+
 async function statIfPresent(peer, path) {
   try { return await peer.call("stat", {path}); }
   catch (error) {
@@ -87,27 +102,31 @@ const addCounts = (a, b) => ({
   dirs: a.dirs + b.dirs, files: a.files + b.files, bytes: a.bytes + b.bytes, unknown: a.unknown + b.unknown,
 });
 
-function targetNames(entries, convertGoogleApps) {
-  const planned = entries.map(entry => ({...entry, targetName: officeName(entry.name,
-    convertGoogleApps ? googleOfficeFormats.get(entry.mime_type) : null)}));
+function targetNames(entries, parent, convertGoogleApps, isOneDrive) {
+  const key = name => isOneDrive(childPath(parent, name)) ? name.toLowerCase() : name;
+  const planned = entries.map(entry => {
+    const name = officeName(entry.name, convertGoogleApps ? googleOfficeFormats.get(entry.mime_type) : null);
+    return {...entry, targetName: destinationName(parent, name, entry.kind === "directory", isOneDrive)};
+  });
   // Reserve the names of all entries, including the final names of exports.
-  const reserved = new Set(planned.map(entry => entry.targetName));
+  const reserved = new Set(planned.map(entry => key(entry.targetName)));
   const counters = new Map();
   return planned.map(entry => {
-    let number = counters.get(entry.targetName);
+    const plannedKey = key(entry.targetName);
+    let number = counters.get(plannedKey);
     let {targetName} = entry;
     if (number) {
       do {
         targetName = suggestedName(entry.targetName, number++, entry.kind === "directory");
-      } while (reserved.has(targetName));
-      reserved.add(targetName);
+      } while (reserved.has(key(targetName)));
+      reserved.add(key(targetName));
     }
-    counters.set(entry.targetName, number ?? 1);
+    counters.set(plannedKey, number ?? 1);
     return {...entry, targetName};
   });
 }
 
-async function listTree(peer, job, signal, report, checkpointBatch) {
+async function listTree(peer, job, signal, report, checkpointBatch, isOneDrive) {
   const {source, id, scanParts = 0} = job;
   const root = {path: source, children: []};
   const directories = [root];
@@ -134,8 +153,9 @@ async function listTree(peer, job, signal, report, checkpointBatch) {
     signal.throwIfAborted();
 
     for (const [index, frame] of batch.entries()) {
+      const parent = frame.item ? under(job.destination, frame.item.relative) : job.destination;
       for (const {name, targetName, kind, size, version, entry_id, mime_type} of
-        targetNames(listings[index], job.convertGoogleApps !== false)) {
+        targetNames(listings[index], parent, job.convertGoogleApps !== false, isOneDrive)) {
         const path = childPath(frame.path, name);
         if (within(path, moveDirectory)) continue;
         if (kind !== "directory" && kind !== "file") throw new Error("Tipo non supportato: " + path);
@@ -305,11 +325,13 @@ function validateInventory(items, job) {
 }
 
 export class FSmove {
-  constructor(peer, {report, canOverwrite = () => false, checkMounts = () => {}, clock = new MoveClock()}) {
+  constructor(peer, {report, canOverwrite = () => false, checkMounts = () => {}, isOneDrive = () => false,
+    clock = new MoveClock()}) {
     this.peer = peer;
     this.report = report;
     this.canOverwrite = canOverwrite;
     this.checkMounts = checkMounts;
+    this.isOneDrive = isOneDrive;
     this.job = null;
     this.clock = clock;
     this.running = false;
@@ -411,6 +433,13 @@ export class FSmove {
     return checkTarget(job.target ?? path, job);
   }
 
+  compatibleTarget(path, directory) {
+    const slash = path.lastIndexOf("/");
+    const parent = path.slice(0, slash) || "/";
+    return checkTarget(childPath(parent, destinationName(parent, path.slice(slash + 1), directory, this.isOneDrive)),
+      this.job);
+  }
+
   async copyFile({source, target, item, before, format, existing, signal, reportBytes}) {
     const options = {entry_ids: item.entryIds};
     const transfer_id = crypto.randomUUID();
@@ -491,7 +520,7 @@ export class FSmove {
         report({phase: "scan", job, ...metrics});
       }, (scanParts, total) => {
         return this.save({...this.job, scanParts, total});
-      }), job);
+      }, this.isOneDrive), job);
       signal.throwIfAborted();
       await peer.writeFile(inventoryPath(job.id), encoder.encode(JSON.stringify(items)));
       await this.save({...this.job, phase: "copy", total: count(items)});
@@ -501,10 +530,11 @@ export class FSmove {
     }
     if (this.job.pending) {
       signal.throwIfAborted();
-      report({phase: "copy", job: this.job, entries: items.length, current: this.job.pending.target});
+      const {pending} = this.job;
+      report({phase: "copy", job: this.job, entries: items.length, current: pending.target});
       if (items[this.job.next]?.kind !== "file") throw new Error("Trasferimento salvato senza file nell’inventario.");
-      if (await matchesPending(peer, this.job.pending, signal)) {
-        await this.advance(items, this.job.next + 1, {size: this.job.pending.size});
+      if (pending.target === this.compatibleTarget(pending.target, false) && await matchesPending(peer, pending, signal)) {
+        await this.advance(items, this.job.next + 1, {size: pending.size});
       } else {
         await this.save({...this.job, pending: null});
       }
@@ -516,7 +546,8 @@ export class FSmove {
       const item = items[index];
       const directory = item.kind === "directory";
       const source = under(job.source, item.sourceRelative ?? item.relative);
-      let target = this.targetFor(item);
+      const originalTarget = this.targetFor(item);
+      let target = originalTarget;
       let before;
       let format;
       let mime;
@@ -549,9 +580,11 @@ export class FSmove {
           target = checkTarget(officeName(target, format), job);
         }
       }
+      target = this.compatibleTarget(target, directory);
+      const normalized = target !== originalTarget;
       let existing = await statIfPresent(peer, target);
       signal.throwIfAborted();
-      if (existing && !(directory && existing.kind === "directory")) {
+      if (existing && !(directory && existing.kind === "directory" && !normalized)) {
         const overwrite = !directory && existing.kind === "file" && existing.version != null &&
           this.canOverwrite(target);
         this.clock.stop();
@@ -574,7 +607,7 @@ export class FSmove {
       try {
         if (directory) {
           if (!existing) await peer.call("mkdir", {path: target});
-          const redirect = this.job.target ? {relative: item.relative, target, end: item.end} : null;
+          const redirect = (this.job.target || normalized) ? {relative: item.relative, target, end: item.end} : null;
           await this.advance(items, index + 1, {redirect});
         } else {
           const size = await this.copyFile({source, target, item, before, format, existing, signal,

@@ -257,6 +257,12 @@ Documenti, Fogli e Presentazioni Google in Word (`.docx`), Excel
 l'estensione Office se manca. Disattivando l'opzione, i file nativi
 Google vengono saltati. La scelta si conserva con il checkpoint.
 
+Quando la destinazione è OneDrive, FSmove sostituisce i caratteri
+riservati, come `:`, con `_` nei nomi copiati. Applica la stessa regola
+alle cartelle e usa un progressivo se due nomi della sorgente diventano
+uguali. La ripresa applica la regola anche a un upload fallito con un
+nome incompatibile.
+
 Se un'esportazione non riesce o il tipo Google non ha un formato Office
 supportato, FSmove salta quel file e registra il percorso, il formato
 richiesto e il motivo disponibile. Usa **Scarica log della copia** per

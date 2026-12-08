@@ -1,11 +1,11 @@
 {
   "google": {
-    "client_id": "",
-    "scopes": []
+    "client_id": "9594107452-23u5bmgtk5vi084str4di8mrr95hdhg2.apps.googleusercontent.com",
+    "scopes": ["https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/drive.file"]
   },
   "microsoft": {
-    "client_id": "",
+    "client_id": "cd776bde-f422-4c0c-9c27-5bd29a1986ea",
     "tenant": "common",
-    "scopes": []
+    "scopes": ["Files.ReadWrite"]
   }
 }
