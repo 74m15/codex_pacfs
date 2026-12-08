@@ -13,11 +13,14 @@ from ..backends import BACKEND_METHODS, ConflictError
 from ..backends.drive import DriveExportError
 from ..vfs import MountError
 from ..streams import CHUNK_SIZE, iter_backend, validate_chunk_size
+from .copy import Copies
 from .transfers import Transfers, TransferLimitError
 
 _MUTATIONS = {"write", "mkdir", "remove", "rename"}
 _TRANSFER = {"open_read", "read_chunk", "open_write", "write_chunk", "finish_write", "close_transfer"}
-_METHODS = set(BACKEND_METHODS) | _TRANSFER | {"list_many"}
+_COPY = {"copy_stat", "copy_list", "copy_mkdir", "copy_start", "copy_poll", "copy_commit", "copy_close",
+         "copy_limit", "copy_end"}
+_METHODS = set(BACKEND_METHODS) | _TRANSFER | _COPY | {"list_many"}
 _LIST_BATCH_LIMIT = 15
 _ERRORS = {
     "FileNotFoundError": FileNotFoundError, "FileExistsError": FileExistsError,
@@ -50,12 +53,16 @@ class Server:
             validate_chunk_size(max_transfer_bytes), transfer_ttl, max_transfers,
         )
         self._mutations = OrderedDict()
+        self._copies = Copies(backend, self._transfers.max_bytes) if hasattr(backend, "_copy_source") else None
 
     @property
     def active_transfers(self):
-        return sum(session.receipt is None for session in self._transfers.sessions.values())
+        copies = len(self._copies.stages) if self._copies else 0
+        return copies + sum(session.receipt is None for session in self._transfers.sessions.values())
 
     async def close_transfers(self):
+        if self._copies:
+            await self._copies.end()
         for transfer_id in tuple(self._transfers.sessions):
             await self._transfers.close_transfer(transfer_id)
         self._transfers.sessions.clear()
@@ -81,6 +88,8 @@ class Server:
     async def _apply(self, method, params, key, fingerprint):
         if method in _TRANSFER:
             return await getattr(self._transfers, method)(**params)
+        if method in _COPY:
+            return await self._copy_operation(method[5:], params)
         if method == "list_many":
             return await self._list_many(**params)
         if method == "read":
@@ -112,6 +121,21 @@ class Server:
             task.add_done_callback(self._observe_mutation)
             self._mutations[key] = (fingerprint, task)
         return await asyncio.shield(task)
+
+    async def _copy_operation(self, method, params):
+        copies = self._copies
+        if copies is None:
+            raise NotImplementedError("Direct copy requires a VFS export")
+        with copies.context():
+            if method == "list":
+                return await self._list_many(**params)
+            if method in ("stat", "mkdir"):
+                return await getattr(self.backend, method)(**params)
+            if method == "limit":
+                return copies.parallel
+            if method in ("poll", "close", "end"):
+                return await getattr(copies, method)(**params)
+            return getattr(copies, method)(**params)
 
     @staticmethod
     def _observe_mutation(task):
@@ -161,7 +185,8 @@ class Server:
                 params["data"] = b64decode(encoded, validate=True)
                 if len(params["data"]) > limit:
                     raise TransferLimitError("RPC payload exceeds the message limit")
-            await self._transfers.prune()
+            if method != "copy_poll":
+                await self._transfers.prune()
             code = -32000
             context = _route.set((*route, self.export_id))
             try:

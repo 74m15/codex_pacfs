@@ -10,7 +10,7 @@ from ._progress import ProgressCallback, notify
 from ._search import filter_items, search_checks, search_timestamp
 
 FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
-FILE_FIELDS = "id,name,mimeType,parents,size,description,properties,appProperties,createdTime,modifiedTime,webViewLink,trashed,shortcutDetails"
+FILE_FIELDS = "id,name,mimeType,parents,size,description,properties,appProperties,createdTime,modifiedTime,version,webViewLink,trashed,shortcutDetails"
 
 
 _NATIVE_FILTERS = {
@@ -122,6 +122,9 @@ class GoogleDrive(Navigation, Client):
             result = await self._request("GET", path, params={"alt": "media"},
                                          download_progress=on_progress)
         return write_destination(result.body, destination)
+
+    def _read_chunks(self, item):
+        return self._download_chunks(self._item(item["id"]), params={"alt": "media"})
 
     async def delete_file(self, item_id):
         """Permanently delete a Google Drive item."""

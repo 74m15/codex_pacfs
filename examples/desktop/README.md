@@ -236,10 +236,22 @@ fuori dalla sorgente.
 **Start** legge i metadati di un massimo di 15 cartelle in parallelo e
 mostra quante cartelle e file ha rilevato, con il volume dei dati noto
 finora. Tieni aperta l'app mentre prepara l'inventario. Quando salva
-l'inventario in `/documenti/FSmove`, inizia la copia a blocchi. Il
-cruscotto mostra l'elemento corrente, l'avanzamento e i conteggi di
-cartelle, file e dati copiati, mancanti o saltati. Lo stato viene
-aggiornato dopo ogni elemento. I tempi di preparazione, copia e totale
+l'inventario in `/documenti/FSmove`, mette in coda fino a tre file
+indipendenti. Le cartelle vengono predisposte prima dei propri file.
+Se Google Drive o OneDrive risponde con HTTP 429, per le code successive
+il servizio procede con un file alla volta durante il periodo di attesa.
+
+Il servizio VFS riutilizza temporaneamente gli elenchi delle cartelle già
+lette e trasferisce il contenuto al suo interno, senza codificarlo in Base64
+tra il servizio e FSmove. Per i file binari di grandi dimensioni con
+destinazione OneDrive, lettura e upload procedono in parallelo con una
+coda a capacità limitata. L'ultimo blocco viene inviato dopo il salvataggio
+del checkpoint. Le esportazioni Office vengono preparate prima dell'upload.
+
+Il cruscotto mostra il percorso corrente e i conteggi aggregati di
+cartelle, file e dati copiati, mancanti o saltati. Il checkpoint
+registra ogni elemento completato, anche quando i file finiscono fuori
+ordine. I tempi di preparazione, copia e totale
 si accumulano tra le riprese. Il worker misura il tempo attivo, comprese
 le normali attese di I/O, ed esclude la pausa e l'attesa di una scelta
 su un conflitto. Le letture simultanee contano una volta sola. Se il

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {decodeBytes, FsError} from "../pacfs/browser/rpc.mjs";
+import {decodeBytes, encodeBytes, FsError} from "../pacfs/browser/rpc.mjs";
 import {FSmove, moveDirectory} from "../examples/desktop/fsmove.mjs";
 import {MoveClock} from "../examples/desktop/fsmove-clock.mjs";
 
@@ -491,10 +491,80 @@ test("a lost commit reply is reconciled from the persisted fingerprint", async (
   f.peer.onCommit = () => { throw new Error("Lost response"); };
   await assert.rejects(copy.run(signal(), unexpectedConflict), /Lost response/);
   const resumed = f.newCopy();
-  assert.equal((await resumed.load()).pending.target, destination + "/file");
+  assert.equal((await resumed.load()).files[0].pending.target, destination + "/file");
   const result = await resumed.run(signal(), unexpectedConflict);
   assert.equal(result.done.files, 1);
   assert.deepEqual(f.commits, [destination + "/file"]);
+});
+
+test("direct transfers finish out of order and resume without repeating confirmed files", async () => {
+  const f = fixture();
+  for (const name of ["first", "second", "third"]) f.file(source + "/" + name, name);
+  const stages = new Map();
+  const directCommits = [];
+  let maxParallel = 0;
+  let lostResponse = true;
+  const {promise, resolve} = Promise.withResolvers();
+  const call = f.peer.call;
+  const write = f.peer.writeFile;
+  f.peer.writeFile = async (path, data, options) => {
+    await write(path, data, options);
+    if (path === checkpoint) {
+      const {files} = JSON.parse(decode(data));
+      if (files?.[1]?.done && files?.[2]?.done) resolve();
+    }
+  };
+  f.peer.call = async (method, params) => {
+    if (method === "copy_limit") return 3;
+    if (method === "copy_list") return call("list_many", params);
+    if (method === "copy_stat") return call("stat", params);
+    if (method === "copy_end") return assert.equal(stages.size, 0);
+    if (!method.startsWith("copy_")) return call(method, params);
+    const {transfer_id, target} = params;
+    switch (method) {
+      case "copy_start": {
+        const data = f.entries.get(params.source).data;
+        const stage = {state: "preparing", bytes: data.length, data};
+        stages.set(transfer_id, stage);
+        maxParallel = Math.max(maxParallel, stages.size);
+        const block = await crypto.subtle.digest("SHA-256", data);
+        const fingerprint = encodeBytes(new Uint8Array(await crypto.subtle.digest("SHA-256", block)));
+        Object.assign(stage, {state: "ready", ready: {target, size: data.length, fingerprint}});
+        break;
+      }
+      case "copy_poll": return stages.get(transfer_id);
+      case "copy_commit": {
+        const stage = stages.get(transfer_id);
+        const path = stage.ready.target;
+        if (path.endsWith("/first") && lostResponse) {
+          await promise;
+          await write(path, stage.data, {create_only: true});
+          directCommits.push(path);
+          lostResponse = false;
+          throw new Error("Lost response");
+        }
+        await write(path, stage.data, {create_only: true});
+        directCommits.push(path);
+        stage.state = "done";
+        break;
+      }
+      case "copy_close": stages.delete(transfer_id); break;
+      default: assert.fail("Unexpected RPC " + method);
+    }
+  };
+  const newCopy = () => new FSmove(f.peer, {report() {}, direct: true});
+  await assert.rejects(newCopy().run(signal(), unexpectedConflict, {source, destination}), /Lost response/);
+  assert.equal(maxParallel, 3);
+  const resumed = newCopy();
+  const job = await resumed.load();
+  assert.equal(job.next, 0);
+  assert.equal(job.files[0].pending.target, destination + "/first");
+  assert.equal(job.done.files, 2);
+  const result = await resumed.run(signal(), unexpectedConflict);
+  assert.equal(result.done.files, 3);
+  assert.equal(directCommits.at(-1), destination + "/first");
+  assert.deepEqual(directCommits.sort(), ["first", "second", "third"].map(name => destination + "/" + name));
+  assert.deepEqual(f.commits, []);
 });
 
 test("discard clears the job and leaves completed and pre-existing entries intact", async () => {

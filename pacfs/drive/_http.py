@@ -3,6 +3,8 @@ import json
 import re
 import sys
 from inspect import isawaitable
+from contextvars import ContextVar
+from contextlib import aclosing
 from http.client import IncompleteRead, RemoteDisconnected
 from dataclasses import dataclass, field
 from urllib.error import HTTPError, URLError
@@ -18,6 +20,7 @@ class Response:
     status: int
     body: bytes
     headers: dict[str, str] = field(default_factory=dict)
+    stream: object = None
 
     def json(self):
         return json.loads(self.body) if self.body else None
@@ -38,6 +41,7 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 _READ_SIZE = 256 * 1024
+observe_throttle = ContextVar("drive_throttle", default=None)
 
 
 def _open_request(method, url, headers, body):
@@ -70,7 +74,7 @@ async def _read_download(read, headers, progress):
     return bytes(data)
 
 
-async def default_transport(method, url, headers, body, *, download_progress=None):
+async def default_transport(method, url, headers, body, *, download_progress=None, stream=False):
     if sys.platform == "emscripten":
         from pyodide.ffi import JsException
         from pyodide.http import AbortError, pyfetch
@@ -81,6 +85,27 @@ async def default_transport(method, url, headers, body, *, download_progress=Non
         try:
             response = await pyfetch(url, **options)
             response_headers = response.headers
+            if stream and response.ok and response.js_response.body:
+                async def chunks():
+                    reader = response.js_response.body.getReader()
+                    done = False
+                    try:
+                        while not done:
+                            chunk = await reader.read()
+                            done = chunk.done
+                            if not done:
+                                yield chunk.value.to_py().tobytes()
+                    except (AbortError, JsException):
+                        raise ConnectionError("Drive download failed") from None
+                    finally:
+                        try:
+                            if not done:
+                                await reader.cancel()
+                        except JsException:
+                            pass
+                        finally:
+                            reader.releaseLock()
+                return Response(response.status, b"", response_headers, chunks())
             if download_progress is not None and response.ok and response.js_response.body:
                 reader = response.js_response.body.getReader()
 
@@ -101,8 +126,17 @@ async def default_transport(method, url, headers, body, *, download_progress=Non
             raise ConnectionError("Drive request failed") from None
 
     result = await asyncio.to_thread(_open_request, method, url, headers, body)
+    response_headers = {k.lower(): v for k, v in result.headers.items()}
+    if stream and 200 <= result.status < 300:
+        async def chunks():
+            with result:
+                try:
+                    while data := await asyncio.to_thread(result.read, _READ_SIZE):
+                        yield data
+                except IncompleteRead:
+                    raise ConnectionError("Incomplete drive response") from None
+        return Response(result.status, b"", response_headers, chunks())
     with result:
-        response_headers = {k.lower(): v for k, v in result.headers.items()}
         try:
             if download_progress is not None and 200 <= result.status < 300:
                 async def read():
@@ -143,7 +177,8 @@ class Client:
         return token
 
     async def _request(self, method, path, *, params=None, payload=None, body=None,
-                       content_type=None, authenticate=True, headers=None, download_progress=None):
+                       content_type=None, authenticate=True, headers=None, download_progress=None,
+                       stream=False):
         url = path if path.startswith("https://") else self.base_url + path
         parts = urlsplit(url)
         if authenticate and (parts.scheme, parts.netloc) != (
@@ -176,9 +211,10 @@ class Client:
                 token = await self._get_token() if authenticate else None
                 if token is not None:
                     attempt_headers["Authorization"] = f"Bearer {token}"
-                if download_progress is not None and self._transport is default_transport:
+                if self._transport is default_transport and (download_progress is not None or stream):
                     response = await self._transport(
-                        method, url, attempt_headers, body, download_progress=report,
+                        method, url, attempt_headers, body,
+                        download_progress=report if download_progress is not None else None, stream=stream,
                     )
                 else:
                     response = await self._transport(method, url, attempt_headers, body)
@@ -193,11 +229,28 @@ class Client:
                 if 200 <= response.status < 300:
                     return response
                 status = response.status
+                if status == 429 and (observer := observe_throttle.get()) is not None:
+                    observer()
                 if retry == self._max_retries or not (
                     status in (401, 408, 429) or 500 <= status < 600
                 ):
                     raise self._response_error(response, token)
             await asyncio.sleep(2 ** min(retry, 3))
+
+    async def _download_chunks(self, path, **options):
+        response = await self._request("GET", path, stream=True, **options)
+        if response.stream is None:
+            for offset in range(0, len(response.body), _READ_SIZE):
+                yield response.body[offset:offset + _READ_SIZE]
+            return
+        size = 0
+        async with aclosing(response.stream) as chunks:
+            async for chunk in chunks:
+                size += len(chunk)
+                yield chunk
+        total = _content_length(response.headers)
+        if total is not None and size != total:
+            raise ConnectionError("Incomplete drive download")
 
     @staticmethod
     def _response_error(response, token):

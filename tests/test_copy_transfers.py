@@ -1,0 +1,165 @@
+import asyncio
+import base64
+from hashlib import sha256
+import json
+import unittest
+from urllib.parse import unquote, urlsplit
+
+from pacfs.drive import GoogleDrive, OneDrive
+from pacfs.drive._http import Response
+from pacfs.drive.onedrive import _CHUNK_SIZE
+from pacfs.service import VFSService
+from pacfs.streams import CHUNK_SIZE
+
+
+def reply(data, status=200):
+    return Response(status, json.dumps(data).encode())
+
+
+class CopyTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.payload = bytes(range(256)) * (80 * 1024) + b"end"
+        self.root = {"id": "root-g", "name": "Root", "mimeType": "application/vnd.google-apps.folder"}
+        self.source = {"id": "source", "name": "test.bin", "size": str(len(self.payload)),
+                       "version": "1", "parents": ["root-g"]}
+        self.fragments = []
+        self.saved = {}
+        self.calls = []
+        self.can_read = asyncio.Event()
+        self.canceled = asyncio.Event()
+        self.block_after_first = False
+        self.rate_limited = False
+        self.service = VFSService()
+        google = GoogleDrive(lambda _: "test", max_retries=0, transport=self.google)
+        microsoft = OneDrive(lambda _: "test", max_retries=0, transport=self.graph)
+        google._read_chunks = self.chunks
+        self.service.register_backend("google", google)
+        self.service.register_backend("onedrive", microsoft)
+        self.service.mount("/google", "google", read_only=True)
+        self.service.mount("/onedrive", "onedrive")
+        self.service.create_export("test")
+        self.connection = self.service.connect("test")
+        self.addAsyncCleanup(self.service.stop)
+
+    async def google(self, method, url, headers, body):
+        path = urlsplit(url).path
+        self.calls.append(path)
+        if path.endswith("/root"):
+            return reply(self.root)
+        if path.endswith("/files"):
+            if self.rate_limited:
+                return reply({}, 429)
+            return reply({"files": [self.source]})
+        if path.endswith("/source"):
+            return reply(self.source)
+        raise AssertionError(path)
+
+    async def chunks(self, item):
+        self.assertEqual(item["id"], "source")
+        yield self.payload[:_CHUNK_SIZE]
+        # The second source block waits for the destination to accept the first one.
+        await asyncio.wait_for(self.can_read.wait(), timeout=2)
+        yield self.payload[_CHUNK_SIZE:]
+
+    async def graph(self, method, url, headers, body):
+        path = unquote(urlsplit(url).path)
+        self.calls.append(path)
+        root = {"id": "root-m", "name": "Root", "folder": {}}
+        parent = {"id": "target", "name": "target", "folder": {}}
+        if path.endswith("/root"):
+            return reply(root)
+        if path.endswith("root-m/children"):
+            return reply({"value": [parent]})
+        if path.endswith("target/children"):
+            return reply({"value": list(self.saved.values())})
+        if path.endswith("/createUploadSession"):
+            self.assertEqual(json.loads(body), {"item": {"@microsoft.graph.conflictBehavior": "fail"}})
+            return reply({"uploadUrl": "https://transfer.example/session"})
+        if path == "/session" and method == "DELETE":
+            self.assertNotIn("Authorization", headers)
+            self.canceled.set()
+            return reply(None, 204)
+        if path == "/session" and method == "PUT":
+            self.assertNotIn("Authorization", headers)
+            start = sum(map(len, self.fragments))
+            self.assertEqual(headers["Content-Range"], f"bytes {start}-{start + len(body) - 1}/{len(self.payload)}")
+            self.fragments.append(body)
+            if not self.block_after_first:
+                self.can_read.set()
+            if start + len(body) != len(self.payload):
+                return reply({}, 202)
+            item = {"id": "saved", "name": "test.bin", "size": len(self.payload)}
+            self.saved["test.bin"] = item
+            return reply(item, 201)
+        raise AssertionError(path)
+
+    async def request(self, method, *, expected_error=None, **params):
+        response = await self.connection.rpc({"id": method, "jsonrpc": "2.0",
+                                              "method": "fs." + method, "params": params})
+        if expected_error is not None:
+            self.assertEqual(response.get("error", {}).get("data", {}).get("kind"), expected_error, response)
+            return
+        self.assertNotIn("error", response)
+        return response["result"]
+
+    async def start(self):
+        await self.request("copy_list", folders=[{"path": "/google"}])
+        before = await self.request("copy_stat", path="/google/test.bin")
+        await self.request("copy_stat", path="/onedrive/target/test.bin", expected_error="FileNotFoundError")
+        await self.request("copy_start", transfer_id="id", source="/google/test.bin",
+                           target="/onedrive/target/test.bin", before=before, create_only=True)
+
+    async def wait(self, state):
+        async def poll():
+            while True:
+                result = await self.request("copy_poll", transfer_id="id")
+                self.assertNotEqual(result["state"], "failed", result)
+                if result["state"] == state:
+                    return result
+        return await asyncio.wait_for(poll(), timeout=3)
+
+    async def test_streams_and_holds_final_fragment_until_commit(self):
+        await self.start()
+        self.assertTrue(self.connection.busy)
+        receipt = (await self.wait("ready"))["ready"]
+        self.assertEqual(receipt["size"], len(self.payload))
+        hashes = b"".join(sha256(self.payload[i:i + CHUNK_SIZE]).digest()
+                          for i in range(0, len(self.payload), CHUNK_SIZE))
+        self.assertEqual(receipt["fingerprint"], base64.b64encode(sha256(hashes).digest()).decode())
+        self.assertFalse(self.saved)
+        self.assertEqual(b"".join(self.fragments), self.payload[:len(self.payload) // _CHUNK_SIZE * _CHUNK_SIZE])
+        await self.request("copy_commit", transfer_id="id")
+        await self.wait("done")
+        self.assertEqual(b"".join(self.fragments), self.payload)
+        self.assertEqual(self.calls.count("/drive/v3/files"), 1)
+        self.assertEqual(self.calls.count("/v1.0/me/drive/items/target/children"), 1)
+        await self.request("copy_close", transfer_id="id")
+        self.assertFalse(self.connection.busy)
+        self.assertFalse(self.canceled.is_set())
+
+    async def test_cancel_staged_upload_while_source_waits(self):
+        self.block_after_first = True
+        await self.start()
+        self.assertEqual((await self.request("copy_poll", transfer_id="id"))["state"], "preparing")
+        self.assertEqual(len(self.fragments), 1)
+        await self.request("copy_close", transfer_id="id")
+        self.assertTrue(self.canceled.is_set())
+        self.assertFalse(self.saved)
+        self.assertFalse(self.connection.busy)
+
+    async def test_copy_cannot_write_from_a_read_only_export(self):
+        self.service.create_export("reader", read_only=True)
+        self.connection = self.service.connect("reader")
+        before = {"kind": "file", "size": len(self.payload)}
+        await self.request("copy_start", transfer_id="id", source="/google/test.bin",
+                           target="/onedrive/target/test.bin", before=before,
+                           create_only=True, expected_error="PermissionError")
+        self.assertFalse(self.fragments)
+
+    async def test_provider_throttling_reduces_the_next_batch(self):
+        self.assertEqual(await self.request("copy_limit"), 3)
+        self.rate_limited = True
+        response = await self.connection.rpc({"id": "list", "jsonrpc": "2.0", "method": "fs.copy_list",
+                                              "params": {"folders": [{"path": "/google"}]}})
+        self.assertIn("error", response)
+        self.assertEqual(await self.request("copy_limit"), 1)

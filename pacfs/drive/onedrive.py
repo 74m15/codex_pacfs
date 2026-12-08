@@ -55,32 +55,47 @@ class OneDrive(Navigation, Client):
             await notify(on_progress, "upload", len(data), len(data))
             return result.json()
 
+        upload_url = await self._upload_session(path, conflict_behavior)
+        for start in range(0, len(data), _CHUNK_SIZE):
+            chunk = data[start:start + _CHUNK_SIZE]
+            result = await self._upload_fragment(upload_url, start, chunk, len(data))
+            await notify(on_progress, "upload", start + len(chunk), len(data))
+            if result.status in (200, 201):
+                return result.json()
+        raise DriveError(202, "OneDrive did not finalize the upload session")
+
+    async def _upload_session(self, path, conflict_behavior):
         session = await self._request(
             "POST", path + "/createUploadSession",
             payload={"item": {"@microsoft.graph.conflictBehavior": conflict_behavior}},
         )
-        upload_url = session.json()["uploadUrl"]
-        for start in range(0, len(data), _CHUNK_SIZE):
-            chunk = data[start:start + _CHUNK_SIZE]
-            end = start + len(chunk) - 1
-            result = await self._request(
-                "PUT", upload_url, authenticate=False, body=chunk,
-                content_type="application/octet-stream",
-                headers={"Content-Range": f"bytes {start}-{end}/{len(data)}"},
-            )
-            await notify(on_progress, "upload", end + 1, len(data))
-            if result.status in (200, 201):
-                return result.json()
-        raise DriveError(202, "OneDrive did not finalize the upload session")
+        return session.json()["uploadUrl"]
+
+    async def _upload_fragment(self, url, offset, data, size):
+        return await self._request(
+            "PUT", url, authenticate=False, body=data, content_type="application/octet-stream",
+            headers={"Content-Range": f"bytes {offset}-{offset + len(data) - 1}/{size}"},
+        )
+
+    async def _cancel_upload(self, url):
+        await self._request("DELETE", url, authenticate=False)
+
+    @staticmethod
+    def _download_url(item):
+        url = item.get("@microsoft.graph.downloadUrl")
+        if not url:
+            raise ValueError("OneDrive item does not provide a file download URL")
+        return url
+
+    def _read_chunks(self, item):
+        return self._download_chunks(self._download_url(item), authenticate=False)
 
     async def read_file(self, item_id, destination: Destination | None = None, *,
                         on_progress: ProgressCallback | None = None):
         # Graph /content redirects. Fetch the preauthenticated URL directly so
         # browser CORS checks do not encounter an authenticated redirect.
         item = await self.get_metadata(item_id)
-        download_url = item.get("@microsoft.graph.downloadUrl")
-        if not download_url:
-            raise ValueError("OneDrive item does not provide a file download URL")
+        download_url = self._download_url(item)
         result = await self._request("GET", download_url, authenticate=False,
                                      download_progress=on_progress)
         return write_destination(result.body, destination)

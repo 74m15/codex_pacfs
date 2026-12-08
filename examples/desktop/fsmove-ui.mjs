@@ -216,7 +216,7 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
     control("log").disabled = !ready;
   }
 
-  function report({phase, job, entries, current, counts, bytes = 0, size}) {
+  function report({phase, job, entries, current, counts, bytes = 0, fraction = 0}) {
     if (closed) return;
     if (job && !hasLog) {
       hasLog = true;
@@ -241,8 +241,9 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
     } else if (phase === "copy") {
       if (!control("warning").hidden) message("Copia in corso…");
       lastCopy = {phase, entries};
-      const {done, total, skipped, next} = job;
-      const ratio = entries === 0 ? 1 : (next + (size ? Math.min(bytes / size, .99) : 0)) / entries;
+      const {done, total, skipped} = job;
+      const processed = done.dirs + done.files + skipped.dirs + skipped.files;
+      const ratio = entries === 0 ? 1 : (processed + fraction) / entries;
       progress.value = ratio;
       control("percent").textContent = number.format(ratio * 100) + "%";
       control("dirs").textContent = done.dirs + " copiate · " + (total.dirs - done.dirs - skipped.dirs) + " da copiare";

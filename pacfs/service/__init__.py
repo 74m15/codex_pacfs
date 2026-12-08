@@ -70,6 +70,19 @@ class Export:
         return await self.vfs.write_chunks(self._path(path, write=True), chunks,
                                            version=version, create_only=create_only)
 
+    def _copy_source(self, path, entry_ids):
+        resolved = self._path(path)
+        parts = segments(resolved)
+        entry_options(entry_ids, len(segments(path)))
+        if not parts or self.vfs._virtual_children(parts):
+            raise IsADirectoryError(path)
+        mount, real = self.vfs._resolve(parts)
+        return mount.backend, real, self.vfs._entry_options(mount, real, entry_ids)
+
+    def _copy_target(self, path):
+        mount, real = self.vfs._writable(self._path(path, write=True))
+        return mount.backend, real
+
 
 class Connection:
     """A capability for one export, with private handles and RPC transfers."""
@@ -94,6 +107,10 @@ class Connection:
         params = request.get("params") if isinstance(request, dict) else None
         route = params.get("route") if isinstance(params, dict) else None
         if isinstance(route, list) and self.server.export_id in route:
+            return await self.server.dispatch(request)
+        if isinstance(request, dict) and request.get("method") == "fs.copy_poll":
+            # Long polls only observe copy state. Holding the lock would serialize other requests.
+            self._check()
             return await self.server.dispatch(request)
         async with self._lock:
             self._check()

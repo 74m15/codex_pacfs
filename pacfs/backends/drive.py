@@ -1,12 +1,54 @@
-from collections import Counter
+import asyncio
+from collections import Counter, OrderedDict
+from contextvars import ContextVar
+from time import monotonic
 from urllib.parse import unquote
 
 from ..drive import DriveError
+from ..drive._navigation import AmbiguousPathError
 from ..paths import entry_options, segments
 
 
 class DriveExportError(OSError):
     """A failure exporting a document, with a diagnostic safe to send over RPC."""
+
+
+drive_copy_cache = ContextVar("drive_copy_cache", default=None)
+
+
+class DriveCopyCache:
+    """Keep recent provider listings in a single copy connection."""
+
+    def __init__(self):
+        self.entries = OrderedDict()
+
+    async def get(self, key, load):
+        expiry, task = self.entries.get(key, (0, None))
+        if task is None or (task.done() and monotonic() >= expiry):
+            task = asyncio.create_task(load())
+            self.entries[key] = monotonic() + 15, task
+        self.entries.move_to_end(key)
+        if len(self.entries) > 48:
+            for old, (_, previous) in self.entries.items():
+                if old != key and previous.done():
+                    del self.entries[old]
+                    break
+        try:
+            return await asyncio.shield(task)
+        except Exception:
+            if self.entries.get(key, (0, None))[1] is task:
+                del self.entries[key]
+            raise
+
+    def invalidate(self, key):
+        self.entries.pop(key, None)
+
+    async def close(self):
+        tasks = [task for _, task in self.entries.values()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.entries.clear()
 
 
 def _name(raw):
@@ -30,18 +72,36 @@ class DriveBackend:
         mime_type = item.get("mimeType")
         if not directory and mime_type and mime_type.startswith("application/vnd.google-apps."):
             entry["mime_type"] = mime_type
+        if drive_copy_cache.get() and not directory:
+            revision = item.get("version") or item.get("eTag") or item.get("modifiedTime")
+            if revision is not None:
+                entry["revision"] = str(revision)
         return entry
 
     async def _resolve(self, parts, entry_ids=()):
         entry_options(entry_ids, len(parts))
-        item = await self.client.get_metadata(self.root_id)
+        cache = drive_copy_cache.get()
+
+        async def root():
+            return await self.client.get_metadata(self.root_id)
+
+        item = await cache.get((self, None), root) if cache else await root()
         offset = len(parts) - len(entry_ids)
         for index, component in enumerate(parts):
             if not self.client._is_folder(item):
                 raise NotADirectoryError(item["name"])
             name = unquote(component)
             parent_id = item["id"]
-            if index < offset:
+            if cache:
+                children = await self._listed(parent_id)
+                key = name.casefold() if self.client.provider == "microsoft" else name
+                matches = children.get(key, ())
+                if index >= offset:
+                    matches = [child for child in matches if child["id"] == entry_ids[index - offset]]
+                if len(matches) > 1:
+                    raise AmbiguousPathError("Multiple matching Drive entries")
+                item = matches[0] if matches else None
+            elif index < offset:
                 item = await self.client._child(parent_id, name)
             else:
                 entry_id = entry_ids[index - offset]
@@ -53,6 +113,40 @@ class DriveBackend:
             if item is None:
                 raise FileNotFoundError(component)
         return item
+
+    async def _listed(self, parent_id):
+        async def load():
+            children = {}
+            async for child in self.client.list_children(parent_id):
+                name = child["name"]
+                key = name.casefold() if self.client.provider == "microsoft" else name
+                children.setdefault(key, []).append(child)
+            return children
+
+        return await drive_copy_cache.get().get((self, parent_id), load)
+
+    def _invalidate_listing(self, parent_id):
+        if (cache := drive_copy_cache.get()) is not None:
+            cache.invalidate((self, parent_id))
+
+    def _remember_child(self, parent_id, child):
+        cache = drive_copy_cache.get()
+        if cache is None:
+            return
+        key = self, parent_id
+        cached = cache.entries.get(key)
+        if not cached:
+            return
+        _, task = cached
+        if (not child or not {"id", "name"} <= child.keys() or not task.done()
+                or task.cancelled() or task.exception() is not None):
+            cache.invalidate(key)
+            return
+        name = child["name"]
+        if self.client.provider == "microsoft":
+            name = name.casefold()
+        children = task.result()
+        children[name] = [item for item in children.get(name, ()) if item["id"] != child["id"]] + [child]
 
     async def _parent(self, path):
         parts = segments(path)
@@ -73,8 +167,12 @@ class DriveBackend:
         item = await self._resolve(segments(path), entry_ids)
         if not self.client._is_folder(item):
             raise NotADirectoryError(path)
-        children = [(self._entry(child), child["id"])
-                    async for child in self.client.list_children(item["id"])]
+        if drive_copy_cache.get():
+            groups = await self._listed(item["id"])
+            children = [(self._entry(child), child["id"]) for group in groups.values() for child in group]
+        else:
+            children = [(self._entry(child), child["id"])
+                        async for child in self.client.list_children(item["id"])]
         names = Counter(entry["name"] for entry, _ in children)
         for entry, entry_id in children:
             # Descendants extend the ID suffix of an already disambiguated directory.
@@ -86,6 +184,9 @@ class DriveBackend:
         item = await self._resolve(segments(path), entry_ids)
         if self.client._is_folder(item):
             raise IsADirectoryError(path)
+        return await self._read_item(item, export_mime_type)
+
+    async def _read_item(self, item, export_mime_type):
         if export_mime_type is None:
             return await self.client.read_file(item["id"])
         if self.client.provider != "google":
@@ -115,7 +216,15 @@ class DriveBackend:
         parent, name = await self._parent(path)
         if await self.client._child(parent, name) is not None:
             raise FileExistsError(path)
-        return self._entry(await self.client.create_folder(name, parent))
+        try:
+            child = await self.client.create_folder(name, parent)
+        except DriveError as error:
+            if error.status == 409:
+                self._invalidate_listing(parent)
+                raise FileExistsError(path) from error
+            raise
+        self._remember_child(parent, child)
+        return self._entry(child)
 
     async def remove(self, path):
         parent, name = await self._parent(path)
