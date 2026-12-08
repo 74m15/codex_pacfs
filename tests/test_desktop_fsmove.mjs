@@ -87,8 +87,15 @@ function fixture() {
 
 const source = "/work/source";
 const destination = "/documenti/dest";
+const checkpoint = moveDirectory + "/.pacfs-copy.json";
 const signal = () => new AbortController().signal;
 const unexpectedConflict = () => assert.fail("Unexpected conflict");
+
+function archivedLog(f, log) {
+  const path = moveDirectory + "/log-fsmove-" + log.id + ".json";
+  assert.deepEqual([...f.entries.keys()].filter(name => name.startsWith(moveDirectory + "/")), [path]);
+  assert.deepEqual(JSON.parse(decode(f.entries.get(path).data)), log);
+}
 
 test("inventory reports running totals while reading up to fifteen folders per batch", async () => {
   const f = fixture();
@@ -145,7 +152,7 @@ test("resuming an interrupted inventory lists only folders without a saved batch
   assert.equal(result.done.files, 17);
   assert.deepEqual(batchHistory.map(batch => batch.length), [15, 2, 2]);
   assert.deepEqual(batchHistory[1], batchHistory[2]);
-  assert.equal([...f.entries.keys()].filter(path => path.startsWith(moveDirectory + "/")).length, 0);
+  archivedLog(f, result.log);
 });
 
 test("the active clock excludes suspended intervals and resumes measuring the current phase", () => {
@@ -243,7 +250,100 @@ test("copy merges folders and offers safe choices for file and folder name confl
   assert.equal(decode(f.entries.get(destination + "/skip").data), "keep");
   assert.equal(decode(f.entries.get(destination + "/shared/added").data), "addition");
   assert.equal(decode(f.entries.get(destination + "/shared/kept").data), "keep");
-  assert.equal([...f.entries].filter(([path]) => path.startsWith(moveDirectory + "/")).length, 0);
+  archivedLog(f, result.log);
+});
+
+test("Google Apps receive Office names and conversion failures are recorded without stopping the copy", async () => {
+  const f = fixture();
+  f.file(source + "/Plan.docx", "existing in source");
+  for (const [name, kind] of [["Plan", "document"], ["Budget", "spreadsheet"], ["Slides.pptx", "presentation"],
+    ["Broken", "document"], ["Form", "form"]]) {
+    f.file(source + "/" + name, "native");
+    f.entries.get(source + "/" + name).mime_type = "application/vnd.google-apps." + kind;
+  }
+  const read = f.peer.readChunks;
+  const expectedMimes = new Map([
+    ["Plan", "wordprocessingml.document"], ["Budget", "spreadsheetml.sheet"],
+    ["Slides.pptx", "presentationml.presentation"], ["Broken", "wordprocessingml.document"],
+  ]);
+  f.peer.readChunks = async function* (path, options) {
+    const name = path.split("/").at(-1);
+    if (!expectedMimes.has(name)) {
+      assert.equal(options.export_mime_type, undefined);
+      yield* read(path);
+      return;
+    }
+    assert.equal(options.export_mime_type,
+      "application/vnd.openxmlformats-officedocument." + expectedMimes.get(name));
+    if (name === "Broken") throw new FsError("DriveExportError", "HTTP 403 (exportSizeLimitExceeded)");
+    yield encode(name + " converted");
+  };
+  const result = await f.newCopy().run(signal(), unexpectedConflict, {source, destination});
+  for (const [name, data] of [["Plan.docx", "existing in source"], ["Plan (1).docx", "Plan converted"],
+    ["Budget.xlsx", "Budget converted"], ["Slides.pptx", "Slides.pptx converted"]]) {
+    assert.equal(decode(f.entries.get(destination + "/" + name).data), data);
+  }
+  assert.equal(result.done.files, 4);
+  assert.equal(result.skipped.files, 2);
+  assert.equal(result.done.unknown, 0);
+  assert.equal(result.log.convertGoogleApps, true);
+  assert.equal(result.log.outcome, "completata");
+  assert.deepEqual(result.log.exportErrors.map(({source, target, message}) => [source, target, message]), [
+    [source + "/Broken", destination + "/Broken.docx", "HTTP 403 (exportSizeLimitExceeded)"],
+    [source + "/Form", destination + "/Form", "Nessun formato di esportazione MS Office disponibile."],
+  ]);
+  assert.equal(f.staged.size, 0);
+  archivedLog(f, result.log);
+});
+
+test("a legacy copy resumes with conversion enabled and obtains missing MIME from stat", async () => {
+  const f = fixture();
+  f.file(source + "/Done", "already copied");
+  f.file(destination + "/Done", "already copied");
+  f.file(source + "/Report", "native");
+  f.entries.get(source + "/Report").mime_type = "application/vnd.google-apps.document";
+  const copy = f.newCopy();
+  await copy.create(source, destination);
+  const job = copy.job;
+  const inventory = [{relative: "/Done", kind: "file", size: 14, version: null},
+    {relative: "/Report", kind: "file", size: null, version: null}];
+  await f.peer.writeFile(moveDirectory + "/.pacfs-inventory-" + job.id + ".json", encode(JSON.stringify(inventory)));
+  job.phase = "copy";
+  job.total = {dirs: 0, files: 2, bytes: 14, unknown: 1};
+  job.done = {dirs: 0, files: 1, bytes: 14, unknown: 0};
+  job.next = 1;
+  delete job.convertGoogleApps;
+  await f.peer.writeFile(checkpoint, encode(JSON.stringify(job)));
+  f.peer.readChunks = async function* (path, options) {
+    assert.equal(path, source + "/Report");
+    assert.ok(options.export_mime_type.endsWith("wordprocessingml.document"));
+    yield encode("office");
+  };
+  const result = await f.newCopy().run(signal(), unexpectedConflict);
+  assert.deepEqual(f.commits, [destination + "/Report.docx"]);
+  assert.equal(result.done.bytes, 20);
+  assert.equal(result.log.convertGoogleApps, true);
+});
+
+test("disabling conversion is saved explicitly and skips native files when resumed", async () => {
+  const f = fixture();
+  f.file(source + "/Report", "native");
+  f.entries.get(source + "/Report").mime_type = "application/vnd.google-apps.document";
+  f.file(source + "/plain.pdf", "plain");
+  const copy = f.newCopy();
+  await copy.create(source, destination, false);
+  assert.equal(JSON.parse(decode(await f.peer.readFile(checkpoint))).convertGoogleApps, false);
+  const read = f.peer.readChunks;
+  f.peer.readChunks = async function* (path, options) {
+    assert.equal(path, source + "/plain.pdf");
+    assert.equal(options.export_mime_type, undefined);
+    yield* read(path);
+  };
+  const result = await f.newCopy().run(signal(), unexpectedConflict, {source, destination, convertGoogleApps: true});
+  assert.deepEqual(f.commits, [destination + "/plain.pdf"]);
+  assert.equal(result.skipped.files, 1);
+  assert.equal(result.log.convertGoogleApps, false);
+  assert.deepEqual(result.log.exportErrors, []);
 });
 
 test("duplicate source names are numbered without mixing their files or requesting a decision", async () => {
@@ -351,11 +451,12 @@ test("discard clears the job and leaves completed and pre-existing entries intac
   }), {name: "AbortError"});
   const reopened = f.newCopy();
   assert.ok(await reopened.load());
-  await reopened.discard();
+  const log = await reopened.discard();
   assert.equal(await reopened.load(), null);
   assert.equal(decode(f.entries.get(destination + "/first").data), "done");
   assert.equal(decode(f.entries.get(destination + "/second").data), "keep");
-  assert.equal([...f.entries].filter(([path]) => path.startsWith(moveDirectory + "/")).length, 0);
+  assert.equal(log.outcome, "interrotta");
+  archivedLog(f, log);
 });
 
 test("copy rejects destinations in the source and refuses a changed source file", async () => {

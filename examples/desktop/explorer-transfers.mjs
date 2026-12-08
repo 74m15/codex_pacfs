@@ -181,7 +181,7 @@ export async function uploadItems(peer, target, sources, askZip, progress, signa
   return summary;
 }
 
-function downloadURL(blob, name) {
+export function downloadURL(blob, name) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;

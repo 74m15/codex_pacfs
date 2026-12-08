@@ -249,6 +249,20 @@ Se più elementi nella stessa cartella sorgente hanno lo stesso nome, il
 primo lo conserva e gli altri ricevono un progressivo, per esempio
 `foto (1).jpg`, `foto (2).jpg` o `Album (1)`. Il progressivo evita i
 nomi già occupati nella stessa cartella sorgente.
+
+**Converti Google Apps** è attivo per impostazione predefinita, anche
+per i checkpoint creati prima dell'aggiunta dell'opzione. Converte
+Documenti, Fogli e Presentazioni Google in Word (`.docx`), Excel
+(`.xlsx`) e PowerPoint (`.pptx`). FSmove conserva il nome e aggiunge
+l'estensione Office se manca. Disattivando l'opzione, i file nativi
+Google vengono saltati. La scelta si conserva con il checkpoint.
+
+Se un'esportazione non riesce o il tipo Google non ha un formato Office
+supportato, FSmove salta quel file e registra il percorso, il formato
+richiesto e il motivo disponibile. Usa **Scarica log della copia** per
+ottenere il JSON del lavoro corrente. FSmove conserva un log separato
+per ogni copia conclusa o interrotta sotto `/documenti/FSmove`.
+
 Quando una cartella esiste già a destinazione, FSmove ne riusa il
 contenuto come destinazione per i suoi figli. Per gli altri conflitti
 puoi scegliere **Salta**, **Rinomina copia** o **Sovrascrivi**. La

@@ -60,8 +60,10 @@ class Export:
     async def open_reader(self, path):
         return await self.vfs.open_reader(self._path(path))
 
-    def iter_read(self, path, *, chunk_size=FILE_BLOCK, entry_ids=()):
+    def iter_read(self, path, *, chunk_size=FILE_BLOCK, entry_ids=(), export_mime_type=None):
         options = entry_options(entry_ids, len(segments(path)))
+        if export_mime_type is not None:
+            options["export_mime_type"] = export_mime_type
         return iter_backend(self.vfs, self._path(path), chunk_size, **options)
 
     async def write_chunks(self, path, chunks, *, version=None, create_only=False):

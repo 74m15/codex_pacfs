@@ -6,6 +6,7 @@ let mounts = [];
 let controller;
 let conflict;
 let nextConflict = 0;
+let lastLog;
 
 function mountAt(path) {
   return mounts.filter(mount => within(path, mount.path))
@@ -45,8 +46,9 @@ function report({job, ...progress}) {
 function snapshot() {
   const job = copy?.job;
   return {job: job ? {phase: job.phase, source: job.source, destination: job.destination,
-    total: job.total, done: job.done, skipped: job.skipped, next: job.next} : null,
-    timing: copy?.elapsed()};
+    total: job.total, done: job.done, skipped: job.skipped, next: job.next,
+    convertGoogleApps: job.convertGoogleApps !== false} : null,
+    timing: copy?.elapsed(), hasLog: Boolean(job || lastLog)};
 }
 
 function resolveConflict(info, signal) {
@@ -88,7 +90,8 @@ async function run(paths, configuredMounts) {
     const task = copy.run(signal, resolveConflict, paths);
     reportTiming();
     const result = await task;
-    return {done: result.done};
+    lastLog = result.log;
+    return {done: result.done, exportErrors: lastLog.exportErrors.length};
   } catch (error) {
     if (error === signal.reason) return {paused: true};
     throw error;
@@ -122,7 +125,11 @@ self.onmessage = async ({data}) => {
       case "discard":
         if (controller) throw new Error("Attendi la sospensione della copia.");
         await copy.load();
-        await copy.discard();
+        lastLog = await copy.discard() ?? lastLog;
+        break;
+      case "log":
+        result = copy.copyLog() ?? lastLog;
+        if (!result) throw new Error("Nessun log di copia disponibile.");
         break;
       case "boundary":
         copy?.clock.sample(data.wall);

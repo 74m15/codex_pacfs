@@ -10,6 +10,7 @@ from contextlib import aclosing
 from uuid import uuid4
 
 from ..backends import BACKEND_METHODS, ConflictError
+from ..backends.drive import DriveExportError
 from ..vfs import MountError
 from ..streams import CHUNK_SIZE, iter_backend, validate_chunk_size
 from .transfers import Transfers, TransferLimitError
@@ -24,6 +25,7 @@ _ERRORS = {
     "PermissionError": PermissionError, "MountError": MountError,
     "ConflictError": ConflictError, "OSError": OSError, "ValueError": ValueError,
     "NotImplementedError": NotImplementedError, "TransferLimitError": TransferLimitError,
+    "DriveExportError": DriveExportError,
 }
 _route = ContextVar("pacfs_export_route", default=())
 MAX_BYTES = 16 * 1024 * 1024
@@ -174,6 +176,8 @@ class Server:
             response["result"] = result
         except (KeyError, TypeError):
             response["error"] = {"code": -32602, "message": "Invalid RPC parameters"}
+        except DriveExportError as error:
+            response["error"] = {"code": code, "message": str(error), "data": {"kind": "DriveExportError"}}
         except Exception as error:
             kind = type(error).__name__
             if kind in _ERRORS:

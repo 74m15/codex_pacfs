@@ -1,4 +1,4 @@
-import {childPath} from "./explorer-transfers.mjs";
+import {childPath, downloadURL} from "./explorer-transfers.mjs";
 import {moveDirectory, movePath, within} from "./fsmove.mjs";
 import {moveWorker} from "./fsmove-client.mjs";
 
@@ -170,7 +170,7 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
   const destination = setup.elements.destination;
   const pick = picker(panel, () => peer);
   let worker, peer, job, active, joining, lastCopy;
-  let closed = false, clearing = false, startupPrompt = false, pausing = false, failed = false;
+  let closed = false, clearing = false, startupPrompt = false, pausing = false, failed = false, hasLog = false;
   let leave;
   const lifetime = new Promise(resolve => { leave = resolve; });
 
@@ -193,6 +193,7 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
 
   function applySnapshot(reply) {
     job = reply.job;
+    hasLog = reply.hasLog;
     if (!closed && reply.timing) renderTime(reply.timing);
     if (reply.error) throw new Error(reply.error);
     return reply.result;
@@ -211,10 +212,16 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
     control("stop").disabled = clearing || (!active && !job);
     control("resume").disabled = clearing;
     control("discard").disabled = clearing;
+    control("log").hidden = !hasLog;
+    control("log").disabled = !ready;
   }
 
   function report({phase, job, entries, current, counts, bytes = 0, size}) {
     if (closed) return;
+    if (job && !hasLog) {
+      hasLog = true;
+      update();
+    }
     if (phase) dashboard.hidden = false;
     if (current) {
       control("current").textContent = current;
@@ -291,14 +298,16 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
     active = (async () => {
       try {
         const result = applySnapshot(await worker.request("run", {
-          paths: {source: source.value, destination: destination.value}, mounts: getMounts(),
+          paths: {source: source.value, destination: destination.value,
+            convertGoogleApps: setup.elements.convertGoogleApps.checked}, mounts: getMounts(),
         }));
         if (result.paused) {
           if (lastCopy && job?.phase === "copy") report({...lastCopy, job, current: "In pausa"});
           if (!clearing) message("Copia in pausa. Puoi riprenderla da questa finestra o al prossimo avvio.");
           return;
         }
-        message("Copia completata · " + result.done.files + " file e " + result.done.dirs + " cartelle.");
+        const errors = result.exportErrors ? " · Errori di esportazione nel log: " + result.exportErrors : "";
+        message("Copia completata · " + result.done.files + " file e " + result.done.dirs + " cartelle" + errors + ".");
       } catch (error) {
         if (lastCopy && job?.phase === "copy") report({...lastCopy, job, current: "Copia sospesa"});
         if (!failed) message(error.message, true);
@@ -331,6 +340,7 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
         const reply = await worker.request("discard");
         if (reply.error) throw new Error(reply.error);
         job = reply.job;
+        hasLog = reply.hasLog;
         startupPrompt = false;
         dashboard.hidden = true;
         message("Copia interrotta. Puoi configurare una nuova copia.");
@@ -347,6 +357,15 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
   control("start").onclick = control("resume").onclick = () => { void start(); };
   control("pause").onclick = pause;
   control("stop").onclick = control("discard").onclick = () => { void discard(); };
+  control("log").onclick = async () => {
+    try {
+      const {result: log, error} = await worker.request("log");
+      if (error) throw new Error(error);
+      if (closed) return;
+      const file = new Blob([JSON.stringify(log, null, 2)], {type: "application/json"});
+      downloadURL(file, "log-fsmove-" + log.id + ".json");
+    } catch (error) { if (!closed) message(error.message, true); }
+  };
   setup.onsubmit = event => {
     event.preventDefault();
     if (!control("start").disabled) void start();
@@ -373,6 +392,7 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
         if (job) {
           source.value = job.source;
           destination.value = job.destination;
+          setup.elements.convertGoogleApps.checked = job.convertGoogleApps;
           startupPrompt = true;
           control("paths").textContent = "Copia salvata da " + job.source + " a " + job.destination + ".";
         } else {

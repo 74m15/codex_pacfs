@@ -71,8 +71,12 @@ class Transfers:
         entry.touched = monotonic()
         return entry
 
-    async def open_read(self, path, *, entry_ids=()):
+    async def open_read(self, path, *, entry_ids=(), export_mime_type=None):
         options = entry_options(entry_ids, len(segments(path))) if entry_ids else {}
+        if export_mime_type is not None:
+            if not isinstance(export_mime_type, str) or not export_mime_type:
+                raise ValueError("Invalid export MIME type")
+            options["export_mime_type"] = export_mime_type
         key = uuid4().hex
         await self._allocate(key, _Session("read", iter_backend(self.backend, path, self.chunk_size, **options)))
         return {"transfer_id": key, "chunk_size": self.chunk_size}

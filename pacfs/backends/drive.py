@@ -1,7 +1,12 @@
 from collections import Counter
 from urllib.parse import unquote
 
+from ..drive import DriveError
 from ..paths import entry_options, segments
+
+
+class DriveExportError(OSError):
+    """A failure exporting a document, with a diagnostic safe to send over RPC."""
 
 
 def _name(raw):
@@ -20,8 +25,12 @@ class DriveBackend:
     def _entry(self, item):
         directory = self.client._is_folder(item)
         size = item.get("size")
-        return {"name": _name(item["name"]), "kind": "directory" if directory else "file",
-                "size": None if directory or size is None else int(size), "version": None}
+        entry = {"name": _name(item["name"]), "kind": "directory" if directory else "file",
+                 "size": None if directory or size is None else int(size), "version": None}
+        mime_type = item.get("mimeType")
+        if not directory and mime_type and mime_type.startswith("application/vnd.google-apps."):
+            entry["mime_type"] = mime_type
+        return entry
 
     async def _resolve(self, parts, entry_ids=()):
         entry_options(entry_ids, len(parts))
@@ -73,11 +82,21 @@ class DriveBackend:
                 entry["entry_id"] = entry_id
         return [entry for entry, _ in children]
 
-    async def read(self, path, *, entry_ids=()):
+    async def read(self, path, *, entry_ids=(), export_mime_type=None):
         item = await self._resolve(segments(path), entry_ids)
         if self.client._is_folder(item):
             raise IsADirectoryError(path)
-        return await self.client.read_file(item["id"])
+        if export_mime_type is None:
+            return await self.client.read_file(item["id"])
+        if self.client.provider != "google":
+            raise NotImplementedError("Document export requires Google Drive")
+        try:
+            return await self.client.read_file(item["id"], export_mime_type=export_mime_type)
+        except DriveError as error:
+            detail = f"HTTP {error.status}" + (f" ({error.reason})" if error.reason else "")
+            raise DriveExportError(detail) from error
+        except (ConnectionError, TimeoutError) as error:
+            raise DriveExportError("Google Drive export request failed") from error
 
     async def write(self, path, data, *, version=None, create_only=False):
         if version is not None:

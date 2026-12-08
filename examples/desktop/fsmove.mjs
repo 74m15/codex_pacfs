@@ -6,11 +6,22 @@ export const moveDirectory = "/documenti/FSmove";
 const checkpoint = childPath(moveDirectory, ".pacfs-copy.json");
 const inventoryPath = id => childPath(moveDirectory, ".pacfs-inventory-" + id + ".json");
 const scanPath = (id, index) => childPath(moveDirectory, ".pacfs-scan-" + id + "-" + index + ".json");
+const logPath = id => childPath(moveDirectory, "log-fsmove-" + id + ".json");
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const blockSize = 1024 * 1024;
 const inventoryBatchSize = 15;
 const under = (root, relative) => (root === "/" ? "" : root) + relative;
+const googleOfficeFormats = new Map([
+  ["application/vnd.google-apps.document", {extension: ".docx", mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}],
+  ["application/vnd.google-apps.spreadsheet", {extension: ".xlsx", mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}],
+  ["application/vnd.google-apps.presentation", {extension: ".pptx", mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation"}],
+]);
+const isGoogleApp = mime => typeof mime === "string" && mime.startsWith("application/vnd.google-apps.");
+const officeName = (name, format) => !format || name.toLowerCase().endsWith(format.extension)
+  ? name : name + format.extension;
+
+class ExportReadError extends Error {}
 
 export function within(path, root) {
   return path === root || path.startsWith(root === "/" ? "/" : root + "/");
@@ -76,20 +87,22 @@ const addCounts = (a, b) => ({
   dirs: a.dirs + b.dirs, files: a.files + b.files, bytes: a.bytes + b.bytes, unknown: a.unknown + b.unknown,
 });
 
-function targetNames(entries) {
-  // Keep original names available even if a duplicate appeared earlier in the listing.
-  const reserved = new Set(entries.map(entry => entry.name));
+function targetNames(entries, convertGoogleApps) {
+  const planned = entries.map(entry => ({...entry, targetName: officeName(entry.name,
+    convertGoogleApps ? googleOfficeFormats.get(entry.mime_type) : null)}));
+  // Reserve the names of all entries, including the final names of exports.
+  const reserved = new Set(planned.map(entry => entry.targetName));
   const counters = new Map();
-  return entries.map(entry => {
-    let number = counters.get(entry.name);
-    let targetName = entry.name;
+  return planned.map(entry => {
+    let number = counters.get(entry.targetName);
+    let {targetName} = entry;
     if (number) {
       do {
-        targetName = suggestedName(entry.name, number++, entry.kind === "directory");
+        targetName = suggestedName(entry.targetName, number++, entry.kind === "directory");
       } while (reserved.has(targetName));
       reserved.add(targetName);
     }
-    counters.set(entry.name, number ?? 1);
+    counters.set(entry.targetName, number ?? 1);
     return {...entry, targetName};
   });
 }
@@ -121,7 +134,8 @@ async function listTree(peer, job, signal, report, checkpointBatch) {
     signal.throwIfAborted();
 
     for (const [index, frame] of batch.entries()) {
-      for (const {name, targetName, kind, size, version, entry_id} of targetNames(listings[index])) {
+      for (const {name, targetName, kind, size, version, entry_id, mime_type} of
+        targetNames(listings[index], job.convertGoogleApps !== false)) {
         const path = childPath(frame.path, name);
         if (within(path, moveDirectory)) continue;
         if (kind !== "directory" && kind !== "file") throw new Error("Tipo non supportato: " + path);
@@ -129,7 +143,8 @@ async function listTree(peer, job, signal, report, checkpointBatch) {
           throw new Error("Dimensione non valida: " + path);
         }
         const relative = childPath(frame.item?.relative ?? "/", targetName);
-        const item = {relative, kind, size: size ?? null, version: version ?? null};
+        const item = {relative, kind, size: isGoogleApp(mime_type) ? null : size ?? null, version: version ?? null};
+        if (mime_type != null) item.mimeType = mime_type;
         const sourceRelative = path.slice(source === "/" ? 0 : source.length);
         if (sourceRelative !== relative) item.sourceRelative = sourceRelative;
         if (entry_id != null) item.entryIds = [...(frame.item?.entryIds ?? []), entry_id];
@@ -191,6 +206,14 @@ async function* fileBlocks(peer, path, signal, options) {
   if (length) yield buffer.subarray(0, length);
 }
 
+async function* exportBlocks(peer, path, signal, options) {
+  try { yield* fileBlocks(peer, path, signal, options); }
+  catch (error) {
+    signal.throwIfAborted();
+    throw new ExportReadError(error.message, {cause: error});
+  }
+}
+
 // Use fixed-size block digests so recovery can verify a whole file with bounded I/O buffers.
 async function fingerprint(hashes) {
   const blocks = await new Blob(hashes).arrayBuffer();
@@ -236,6 +259,8 @@ function validateJob(job) {
       movePath(job.source) !== job.source || movePath(job.destination) !== job.destination ||
       !Number.isSafeInteger(job.next) || job.next < 0 || !Array.isArray(job.redirects) ||
       ![job.total, job.done, job.skipped].every(validCounts) ||
+      (job.convertGoogleApps !== undefined && typeof job.convertGoogleApps !== "boolean") ||
+      (job.exportErrors !== undefined && !Array.isArray(job.exportErrors)) ||
       (job.scanParts != null && (!Number.isSafeInteger(job.scanParts) || job.scanParts < 0)) ||
       (job.timing != null && ![job.timing.scan, job.timing.copy, job.timing.uncertain ?? 0]
         .every(value => Number.isFinite(value) && value >= 0))) {
@@ -262,6 +287,7 @@ function validateInventory(items, job) {
   for (const [index, item] of items.entries()) {
     if (!item || item.relative === "/" || movePath(item.relative) !== item.relative ||
         !["directory", "file"].includes(item.kind) ||
+        (item.mimeType != null && typeof item.mimeType !== "string") ||
         (item.size != null && (!Number.isSafeInteger(item.size) || item.size < 0)) ||
         (item.kind === "directory" && (!Number.isSafeInteger(item.end) || item.end <= index || item.end > items.length))) {
       throw new Error("Elemento non valido nell’inventario FSmove.");
@@ -305,12 +331,12 @@ export class FSmove {
   }
 
   async save(job) {
-    const state = {...job, timing: this.elapsed()};
+    const state = {...job, convertGoogleApps: job.convertGoogleApps !== false, timing: this.elapsed()};
     await this.peer.writeFile(checkpoint, encoder.encode(JSON.stringify(state)));
     this.job = state;
   }
 
-  async create(source, destination) {
+  async create(source, destination, convertGoogleApps = true) {
     source = movePath(source);
     destination = movePath(destination);
     checkRoots(source, destination);
@@ -322,7 +348,8 @@ export class FSmove {
     if (!this.running) this.clock.restore();
     const job = {format: 1, id: crypto.randomUUID(), source, destination, phase: "scan",
       next: 0, total: emptyCounts(), done: emptyCounts(), skipped: emptyCounts(),
-      redirects: [], pending: null, target: null, scanParts: 0, timing: this.elapsed()};
+      redirects: [], pending: null, target: null, scanParts: 0, timing: this.elapsed(),
+      convertGoogleApps: convertGoogleApps !== false, exportErrors: []};
     await this.peer.writeFile(checkpoint, encoder.encode(JSON.stringify(job)), {create_only: true});
     this.job = job;
   }
@@ -335,9 +362,20 @@ export class FSmove {
     }
   }
 
-  async discard() {
+  copyLog() {
+    const job = this.job;
+    if (!job) return null;
+    return {id: job.id, source: job.source, destination: job.destination,
+      outcome: job.outcome ?? "incompleta", convertGoogleApps: job.convertGoogleApps !== false,
+      totals: job.total, copied: job.done, skipped: job.skipped, timing: this.elapsed(),
+      exportErrors: job.exportErrors ?? []};
+  }
+
+  async discard(outcome = "interrotta") {
     if (!this.job) return;
-    if (this.job.phase !== "discard") await this.save({...this.job, phase: "discard"});
+    if (this.job.phase !== "discard") await this.save({...this.job, phase: "discard", outcome});
+    const log = this.copyLog();
+    await this.peer.writeFile(logPath(this.job.id), encoder.encode(JSON.stringify(log, null, 2)));
     await removeIfPresent(this.peer, inventoryPath(this.job.id));
     // The following uncommitted batch can be left behind if the worker is terminated.
     for (let part = 0; part <= (this.job.scanParts ?? -1); part++) {
@@ -345,22 +383,24 @@ export class FSmove {
     }
     await removeIfPresent(this.peer, checkpoint);
     this.job = null;
+    return log;
   }
 
-  async advance(items, end, {skip = false, size, redirect} = {}) {
+  async advance(items, end, {skip = false, size, redirect, exportError} = {}) {
     const job = this.job;
     const counts = count(items, job.next, end);
     const total = {...job.total};
-    if (size != null && counts.unknown) {
-      total.bytes += size;
-      total.unknown--;
-      counts.bytes += size;
-      counts.unknown--;
+    if (size != null) {
+      total.bytes += size - counts.bytes;
+      total.unknown -= counts.unknown;
+      counts.bytes = size;
+      counts.unknown = 0;
     }
     const redirects = [...job.redirects, ...(redirect ? [redirect] : [])].filter(item => item.end > end);
     await this.save({...job, total, next: end, pending: null, target: null, redirects,
       done: skip ? job.done : addCounts(job.done, counts),
-      skipped: skip ? addCounts(job.skipped, counts) : job.skipped});
+      skipped: skip ? addCounts(job.skipped, counts) : job.skipped,
+      exportErrors: exportError ? [...(job.exportErrors ?? []), exportError] : job.exportErrors});
   }
 
   targetFor(item) {
@@ -371,11 +411,8 @@ export class FSmove {
     return checkTarget(job.target ?? path, job);
   }
 
-  async copyFile(source, target, item, existing, signal, reportBytes) {
+  async copyFile({source, target, item, before, format, existing, signal, reportBytes}) {
     const options = {entry_ids: item.entryIds};
-    const before = await this.peer.call("stat", {path: source, ...options});
-    if (before.kind !== "file" || (item.version != null && before.version !== item.version) ||
-        (item.size != null && before.size !== item.size)) throw new Error("La sorgente è cambiata: " + source);
     const transfer_id = crypto.randomUUID();
     const hashes = [];
     let size = 0;
@@ -384,7 +421,9 @@ export class FSmove {
       const {chunk_size} = await this.peer.call("open_write", {path: target, transfer_id,
         create_only: !existing, version: existing?.version});
       if (!Number.isSafeInteger(chunk_size) || chunk_size < 1) throw new Error("Blocco di scrittura non valido.");
-      for await (const block of fileBlocks(this.peer, source, signal, options)) {
+      const blocks = format ? exportBlocks(this.peer, source, signal, {...options, export_mime_type: format.mime})
+        : fileBlocks(this.peer, source, signal, options);
+      for await (const block of blocks) {
         hashes.push(await crypto.subtle.digest("SHA-256", block));
         for (let offset = 0; offset < block.length; offset += chunk_size) {
           signal.throwIfAborted();
@@ -397,8 +436,8 @@ export class FSmove {
       }
       signal.throwIfAborted();
       const after = await this.peer.call("stat", {path: source, ...options});
-      if (after.kind !== "file" || before.version !== after.version ||
-          (before.size != null && before.size !== size) || (after.size != null && after.size !== size)) {
+      if (after.kind !== "file" || before.version !== after.version || before.mime_type !== after.mime_type ||
+          before.size !== after.size || (!format && after.size != null && after.size !== size)) {
         throw new Error("La sorgente è cambiata durante la lettura: " + source);
       }
       const pending = {target, size, fingerprint: await fingerprint(hashes)};
@@ -426,7 +465,7 @@ export class FSmove {
         this.clock.start("scan");
         if (!paths) throw new Error("Nessuna copia da avviare.");
         signal.throwIfAborted();
-        await this.create(paths.source, paths.destination);
+        await this.create(paths.source, paths.destination, paths.convertGoogleApps);
       }
       this.clock.start(this.job.phase);
       const result = await this.runJob(signal, resolveConflict);
@@ -478,9 +517,38 @@ export class FSmove {
       const directory = item.kind === "directory";
       const source = under(job.source, item.sourceRelative ?? item.relative);
       let target = this.targetFor(item);
+      let before;
+      let format;
+      let mime;
       const progress = (bytes = 0) => report({phase: "copy", job: this.job, entries: items.length,
-        current: source, bytes, size: item.size});
+        current: source, bytes, size: format ? null : item.size});
       progress();
+      if (!directory) {
+        if (job.convertGoogleApps === false && isGoogleApp(item.mimeType)) {
+          await this.advance(items, index + 1, {skip: true});
+          continue;
+        }
+        // A stat also supplies MIME metadata missing from inventories saved by older versions.
+        before = await peer.call("stat", {path: source, entry_ids: item.entryIds});
+        mime = before.mime_type;
+        if (before.kind !== "file" || (item.version != null && before.version !== item.version) ||
+            (item.size != null && before.size !== item.size) || (item.mimeType != null && item.mimeType !== mime)) {
+          throw new Error("La sorgente è cambiata: " + source);
+        }
+        if (isGoogleApp(mime)) {
+          if (job.convertGoogleApps === false) {
+            await this.advance(items, index + 1, {skip: true});
+            continue;
+          }
+          format = googleOfficeFormats.get(mime);
+          if (!format) {
+            await this.advance(items, index + 1, {skip: true, exportError: {source, target, mime,
+              message: "Nessun formato di esportazione MS Office disponibile."}});
+            continue;
+          }
+          target = checkTarget(officeName(target, format), job);
+        }
+      }
       let existing = await statIfPresent(peer, target);
       signal.throwIfAborted();
       if (existing && !(directory && existing.kind === "directory")) {
@@ -509,10 +577,16 @@ export class FSmove {
           const redirect = this.job.target ? {relative: item.relative, target, end: item.end} : null;
           await this.advance(items, index + 1, {redirect});
         } else {
-          const size = await this.copyFile(source, target, item, existing, signal, progress);
+          const size = await this.copyFile({source, target, item, before, format, existing, signal,
+            reportBytes: progress});
           await this.advance(items, index + 1, {size});
         }
       } catch (error) {
+        if (error instanceof ExportReadError && !signal.aborted) {
+          await this.advance(items, index + 1, {skip: true, exportError: {source, target, mime,
+            format: format.mime, error: error.cause?.name, message: error.message}});
+          continue;
+        }
         // Re-read the destination before asking about a conflict that appeared during a write.
         if (signal.aborted || !(error.destinationConflict || (directory && error.name === "FileExistsError")) ||
             !await statIfPresent(peer, target)) throw error;
@@ -526,7 +600,7 @@ export class FSmove {
     signal.throwIfAborted();
     const result = this.job;
     report({phase: "copy", job: result, entries: items.length, current: "Completato"});
-    await this.discard();
-    return result;
+    const log = await this.discard("completata");
+    return {...result, log};
   }
 }

@@ -146,12 +146,16 @@ class VFS:
         open_reader = getattr(mount.backend, "open_reader", None)
         return await open_reader(real) if open_reader is not None else None
 
-    async def iter_read(self, path, *, chunk_size=CHUNK_SIZE, entry_ids=()):
+    async def iter_read(self, path, *, chunk_size=CHUNK_SIZE, entry_ids=(), export_mime_type=None):
         parts = segments(path)
         if not parts or self._virtual_children(parts):
             raise IsADirectoryError(path)
         mount, real = self._resolve(parts)
         options = self._entry_options(mount, real, entry_ids)
+        if export_mime_type is not None:
+            if not isinstance(mount.backend, DriveBackend):
+                raise NotImplementedError("This mount does not export Google Drive documents")
+            options["export_mime_type"] = export_mime_type
         async with aclosing(iter_backend(mount.backend, real, chunk_size, **options)) as chunks:
             async for chunk in chunks:
                 yield chunk

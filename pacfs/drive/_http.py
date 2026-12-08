@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import sys
 from inspect import isawaitable
 from http.client import IncompleteRead, RemoteDisconnected
@@ -25,8 +26,9 @@ class Response:
 class DriveError(Exception):
     """An HTTP error from a drive provider."""
 
-    def __init__(self, status, detail=""):
+    def __init__(self, status, detail="", *, reason=None):
         self.status = status
+        self.reason = reason
         super().__init__(f"HTTP {status}" + (f" ({detail})" if detail else ""))
 
 
@@ -200,6 +202,7 @@ class Client:
     @staticmethod
     def _response_error(response, token):
         detail = ""
+        reason = None
         if token is not None:
             try:
                 data = response.json()
@@ -208,6 +211,13 @@ class Client:
                     candidate = error.get("message", "")
                     if isinstance(candidate, str):
                         detail = candidate.replace(token, "[redacted]")[:500]
+                    reasons = error.get("errors")
+                    if isinstance(reasons, list) and reasons and isinstance(reasons[0], dict):
+                        candidate = reasons[0].get("reason")
+                        if isinstance(candidate, str) and token not in candidate and re.fullmatch(
+                            r"[A-Za-z][A-Za-z0-9_]{0,63}", candidate
+                        ):
+                            reason = candidate
             except ValueError:
                 pass
-        return DriveError(response.status, detail)
+        return DriveError(response.status, detail, reason=reason)

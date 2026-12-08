@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from pacfs import MountError, VFS
 from pacfs.backends import ConflictError
-from pacfs.backends.drive import DriveBackend
+from pacfs.backends.drive import DriveBackend, DriveExportError
 from pacfs.backends.local import LocalBackend
 from pacfs.drive import FOLDER_MIME_TYPE, GoogleDrive, OneDrive, Response
 from pacfs.drive._navigation import AmbiguousPathError
@@ -147,6 +147,33 @@ class VFSTests(unittest.IsolatedAsyncioTestCase):
             await remote._call("stat", path=path, entry_ids=["first", "blu"])
         with self.assertRaises(PermissionError):
             await remote._call("stat", path="/", entry_ids=["second"])
+
+    async def test_google_workspace_export_passes_mime_and_safe_error_through_chunked_rpc(self):
+        root = reply({"id": "root-id", "name": "Drive", "mimeType": FOLDER_MIME_TYPE})
+        native = "application/vnd.google-apps.document"
+        listing = reply({"files": [{"id": "doc-id", "name": "Report", "mimeType": native}]})
+        transport = ScriptedTransport(root, listing, root, listing, Response(200, b"office"),
+                                      root, listing, reply({"error": {"message": "provider details",
+                                          "errors": [{"reason": "exportSizeLimitExceeded"}]}}, 403))
+        fs = VFS()
+        fs.mount("/google", GoogleDrive(lambda _: "token", transport=transport))
+        connection = Connection(Export(fs, "/google", read_only=True))
+        self.addAsyncCleanup(connection.close)
+        remote = RemoteBackend(connection.rpc)
+        self.assertEqual((await remote.list("/"))[0]["mime_type"], native)
+        mime_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+        async def export():
+            transfer = await remote._call("open_read", path="/Report", export_mime_type=mime_type)
+            return await remote._call("read_chunk", transfer_id=transfer["transfer_id"], offset=0)
+
+        result = await export()
+        self.assertEqual(b64decode(result["data_b64"]), b"office")
+        with self.assertRaisesRegex(DriveExportError, r"^HTTP 403 \(exportSizeLimitExceeded\)$"):
+            await export()
+        for request in (transport.calls[4], transport.calls[7]):
+            self.assertTrue(urlsplit(request[1]).path.endswith("/doc-id/export"))
+            self.assertEqual(params(request), {"mimeType": [mime_type]})
 
     async def test_local_reads_external_changes_and_rejects_symlink(self):
         local = self.backend("local")
