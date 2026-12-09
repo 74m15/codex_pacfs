@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import unittest
@@ -14,6 +15,9 @@ from pacfs.service import VFSService
 from pacfs.streams import CHUNK_SIZE
 
 
+CREATED = "2017-02-03T08:09:10Z"
+
+
 def reply(data, status=200):
     return Response(status, json.dumps(data).encode())
 
@@ -23,7 +27,7 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
         self.payload = bytes(range(256)) * (80 * 1024) + b"end"
         self.root = {"id": "root-g", "name": "Root", "mimeType": "application/vnd.google-apps.folder"}
         self.source = {"id": "source", "name": "test.bin", "size": str(len(self.payload)),
-                       "version": "1", "parents": ["root-g"]}
+                       "version": "1", "parents": ["root-g"], "createdTime": CREATED}
         self.fragments = []
         self.saved = {}
         self.calls = []
@@ -34,6 +38,7 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
         self.rate_limit_headers = {}
         self.graph_pages = {}
         self.download_requested = False
+        self.reject_timestamp = False
         self.service = VFSService()
         google = GoogleDrive(lambda _: "test", max_retries=0, transport=self.google)
         microsoft = OneDrive(lambda _: "test", max_retries=0, transport=self.graph)
@@ -56,6 +61,8 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
                 return Response(429, b"{}", self.rate_limit_headers)
             return reply({"files": [self.source]})
         if path.endswith("/source"):
+            if method == "PATCH":
+                self.source.update(json.loads(body))
             return reply(self.source)
         raise AssertionError(path)
 
@@ -75,7 +82,18 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
             return reply(root)
         if path.endswith("root-m/children"):
             return reply({"value": [parent]})
+        if method == "PATCH":
+            item = next(item for item in self.saved.values() if path.endswith("/" + item["id"]))
+            if self.reject_timestamp:
+                return reply({}, 403)
+            item.update(json.loads(body))
+            return reply(item)
         if path.endswith("target/children"):
+            if method == "POST":
+                name = json.loads(body)["name"]
+                item = {"id": "folder-id", "name": name, "folder": {}, "parentReference": {"id": "target"}}
+                self.saved[name] = item
+                return reply(item, 201)
             query = urlsplit(url).query
             if query in self.graph_pages:
                 return reply(self.graph_pages[query])
@@ -119,12 +137,12 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("error", response)
         return response["result"]
 
-    async def start(self):
+    async def start(self, **options):
         await self.request("copy_list", folders=[{"path": "/google"}])
         before = await self.request("copy_stat", path="/google/test.bin")
         await self.request("copy_stat", path="/onedrive/target/test.bin", expected_error="FileNotFoundError")
         await self.request("copy_start", transfer_id="id", source="/google/test.bin",
-                           target="/onedrive/target/test.bin", before=before, create_only=True)
+                           target="/onedrive/target/test.bin", before=before, create_only=True, **options)
 
     async def wait(self, state):
         async def poll():
@@ -136,7 +154,7 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
         return await asyncio.wait_for(poll(), timeout=3)
 
     async def test_streams_and_holds_final_fragment_until_commit(self):
-        await self.start()
+        await self.start(created_at=CREATED)
         self.assertTrue(self.connection.busy)
         staged = await self.wait("ready")
         receipt = staged["ready"]
@@ -152,6 +170,7 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b"".join(self.fragments), self.payload[:2 * block])
         await self.request("copy_commit", transfer_id="id")
         self.assertEqual((await self.wait("done"))["uploaded"], len(self.payload))
+        self.assertEqual(self.saved["test.bin"]["fileSystemInfo"], {"createdDateTime": CREATED})
         self.assertEqual(b"".join(self.fragments), self.payload)
         self.assertEqual(self.calls.count("/drive/v3/files"), 1)
         self.assertEqual(self.calls.count("/v1.0/me/drive/items/target/children"), 1)
@@ -161,14 +180,37 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_onedrive_streaming_continues_above_the_staging_limit(self):
         self.connection.server = Server(self.connection.export, "test", max_transfer_bytes=_CHUNK_SIZE)
-        await self.start()
+        self.reject_timestamp = True
+        await self.start(created_at=CREATED)
         receipt = (await self.wait("ready"))["ready"]
         self.assertEqual(receipt["size"], len(self.payload))
         self.assertFalse(self.saved)
         await self.request("copy_commit", transfer_id="id")
         self.assertEqual((await self.wait("done"))["uploaded"], len(self.payload))
+        self.assertNotIn("fileSystemInfo", self.saved["test.bin"])
         self.assertEqual(b"".join(self.fragments), self.payload)
         await self.request("copy_close", transfer_id="id")
+
+    async def test_folder_without_an_inventory_timestamp_uses_the_current_time(self):
+        begin = datetime.now(timezone.utc)
+        await self.request("copy_mkdir", path="/onedrive/target/folder")
+        timestamp = self.saved["folder"]["fileSystemInfo"]["createdDateTime"]
+        self.assertLessEqual(begin, datetime.fromisoformat(timestamp))
+        self.assertLessEqual(datetime.fromisoformat(timestamp), datetime.now(timezone.utc))
+        metadata = await self.request("copy_stat", path="/onedrive/target/folder")
+        self.assertEqual(metadata["created_at"], timestamp)
+
+    async def test_copy_inventory_reads_google_creation_time(self):
+        entries = await self.request("copy_list", folders=[{"path": "/google"}])
+        self.assertEqual(entries[0][0]["created_at"], CREATED)
+
+    async def test_creation_time_write_respects_permissions_and_uses_google_metadata(self):
+        new_timestamp = "2021-08-06T09:10:11Z"
+        self.assertFalse(await self.request("set_created_at", path="/google/test.bin", created_at=new_timestamp))
+        self.assertEqual(self.source["createdTime"], CREATED)
+        self.service.mount("/google-write", "google")
+        self.assertTrue(await self.request("set_created_at", path="/google-write/test.bin", created_at=new_timestamp))
+        self.assertEqual(self.source["createdTime"], new_timestamp)
 
     async def test_whole_file_staging_still_checks_the_configured_limit(self):
         self.connection.server = Server(self.connection.export, "test", max_transfer_bytes=_CHUNK_SIZE)

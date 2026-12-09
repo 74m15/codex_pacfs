@@ -51,6 +51,9 @@ class Export:
     async def mkdir(self, path):
         return await self.vfs.mkdir(self._path(path, write=True))
 
+    async def set_created_at(self, path, created_at):
+        return await self.vfs.set_created_at(self._path(path, write=True), created_at)
+
     async def remove(self, path):
         await self.vfs.remove(self._path(path, write=True))
 

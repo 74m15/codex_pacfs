@@ -172,7 +172,7 @@ async function listTree(peer, job, signal, report, checkpointBatch, isOneDrive, 
 
     for (const [index, frame] of batch.entries()) {
       const parent = frame.item ? under(job.destination, frame.item.relative) : job.destination;
-      for (const {name, targetName, kind, size, version, revision, entry_id, mime_type} of
+      for (const {name, targetName, kind, size, version, revision, entry_id, mime_type, created_at} of
         targetNames(listings[index], parent, job.convertGoogleApps !== false, isOneDrive)) {
         const path = childPath(frame.path, name);
         if (within(path, moveDirectory)) continue;
@@ -184,6 +184,7 @@ async function listTree(peer, job, signal, report, checkpointBatch, isOneDrive, 
         const item = {relative, kind, size: isGoogleApp(mime_type) ? null : size ?? null, version: version ?? null};
         if (mime_type != null) item.mimeType = mime_type;
         if (revision != null) item.revision = revision;
+        if (typeof created_at === "string" && Number.isFinite(Date.parse(created_at))) item.createdAt = created_at;
         const sourceRelative = path.slice(source === "/" ? 0 : source.length);
         if (sourceRelative !== relative) item.sourceRelative = sourceRelative;
         if (entry_id != null) item.entryIds = [...(frame.item?.entryIds ?? []), entry_id];
@@ -385,6 +386,7 @@ function validateInventory(items, job) {
         !["directory", "file"].includes(item.kind) ||
         (item.mimeType != null && typeof item.mimeType !== "string") ||
         (item.revision != null && typeof item.revision !== "string") ||
+        (item.createdAt != null && (typeof item.createdAt !== "string" || !Number.isFinite(Date.parse(item.createdAt)))) ||
         (item.size != null && (!Number.isSafeInteger(item.size) || item.size < 0)) ||
         (item.kind === "directory" && (!Number.isSafeInteger(item.end) || item.end <= index || item.end > items.length))) {
       throw new Error("Elemento non valido nell’inventario FSmove.");
@@ -524,6 +526,11 @@ export class FSmove {
       this.job);
   }
 
+  async preserveCreationTime(path, item) {
+    try { await this.peer.call("set_created_at", {path, created_at: item.createdAt}); }
+    catch { /* Older or unsupported backends keep their assigned timestamp. */ }
+  }
+
   async copyFile({source, target, item, before, format, existing, signal, progress, onPending}) {
     const options = {entry_ids: item.entryIds};
     const transfer_id = crypto.randomUUID();
@@ -592,7 +599,7 @@ export class FSmove {
       signal.throwIfAborted();
       await peer.call("copy_start", {transfer_id, source, target, before: {kind, size, version, mime_type, revision},
         entry_ids: item.entryIds, export_mime_type: format?.mime,
-        create_only: !existing, version: existing?.version});
+        create_only: !existing, version: existing?.version, created_at: item.createdAt});
       const {ready} = await wait("ready", true);
       signal.throwIfAborted();
       if (!validPending(ready, this.job) || ready.target !== target) throw new Error("Trasferimento non valido.");
@@ -728,6 +735,7 @@ export class FSmove {
             report(source);
           }
         }});
+      if (!this.direct) await this.preserveCreationTime(target, item);
       await this.updateFile(index, {}, {item, size});
     } catch (error) {
       if (error instanceof ExportReadError || error.name === "DriveExportError") {
@@ -738,6 +746,7 @@ export class FSmove {
           await fileOperation(plan, "verify_destination", () => statIfPresent(this.peer, target))) {
         const pending = this.job.files?.[index]?.pending;
         if (pending && await fileOperation(plan, "verify_destination", () => matchesPending(this.peer, pending, signal))) {
+          await this.preserveCreationTime(target, item);
           await this.updateFile(index, {}, {item, size: pending.size});
         } else {
           await this.updateFile(index, {pending: null});
@@ -802,6 +811,7 @@ export class FSmove {
           const location = {source: under(this.job.source, item.sourceRelative ?? item.relative), target: pending.target};
           if (pending.target === this.compatibleTarget(pending.target, false) &&
               await fileOperation(location, "verify_destination", () => matchesPending(this.peer, pending, signal))) {
+            await this.preserveCreationTime(pending.target, item);
             await this.updateFile(index++, {}, {item, size: pending.size});
             continue;
           }
@@ -936,7 +946,10 @@ export class FSmove {
         }
         const {target, existing, redirect} = plan;
         try {
-          if (!existing) await this.metadata.call("mkdir", {path: target});
+          if (!existing) {
+            await this.metadata.call("mkdir", {path: target, created_at: item.createdAt});
+            if (!this.direct) await this.preserveCreationTime(target, item);
+          }
         } catch (error) {
           if (error.name !== "FileExistsError" || !await statIfPresent(peer, target)) throw error;
           continue;

@@ -1,6 +1,6 @@
 import {transferHandler} from "./transfers.mjs";
 
-const methods = new Set(["stat", "list", "read", "write", "mkdir", "remove", "rename"]);
+const methods = new Set(["stat", "list", "read", "write", "mkdir", "remove", "rename", "set_created_at"]);
 const transferMethods = new Set(["open_read", "read_chunk", "open_write", "write_chunk", "finish_write", "close_transfer"]);
 export const maxBytes = 16 * 1024 * 1024;
 
@@ -62,6 +62,8 @@ export function serveBackend(backend, exportId) {
         response.result = {data_b64: encodeBytes(bytes)};
       } else if (name === "rename") {
         await backend.rename(source, target);
+      } else if (name === "set_created_at") {
+        response.result = (await backend.setCreatedAt?.(path, params.created_at)) ?? false;
       } else {
         response.result = await backend[name](path);
       }

@@ -1,7 +1,7 @@
 from contextlib import aclosing
 from dataclasses import dataclass
 
-from .backends import BACKEND_METHODS, Backend
+from .backends import BACKEND_METHODS, Backend, preserve_created_at
 from .backends.drive import DriveBackend
 from .drive import GoogleDrive, OneDrive
 from .paths import absolute, entry_options, segments, within
@@ -194,6 +194,10 @@ class VFS:
     async def mkdir(self, path):
         mount, real = self._writable(path)
         return await mount.backend.mkdir(real)
+
+    async def set_created_at(self, path, created_at):
+        mount, real = self._writable(path)
+        return await preserve_created_at(mount.backend, real, created_at)
 
     async def remove(self, path):
         """Remove a file or empty directory."""

@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from contextlib import aclosing
 from uuid import uuid4
 
-from ..backends import BACKEND_METHODS, ConflictError
+from ..backends import BACKEND_METHODS, ConflictError, preserve_created_at
 from ..backends.drive import DriveExportError
 from ..vfs import MountError
 from ..streams import CHUNK_SIZE, iter_backend, validate_chunk_size
@@ -20,7 +20,7 @@ _MUTATIONS = {"write", "mkdir", "remove", "rename"}
 _TRANSFER = {"open_read", "read_chunk", "open_write", "write_chunk", "finish_write", "close_transfer"}
 _COPY = {"copy_stat", "copy_list", "copy_mkdir", "copy_start", "copy_poll", "copy_commit", "copy_close",
          "copy_limit", "copy_end"}
-_METHODS = set(BACKEND_METHODS) | _TRANSFER | _COPY | {"list_many"}
+_METHODS = set(BACKEND_METHODS) | _TRANSFER | _COPY | {"list_many", "set_created_at"}
 _LIST_BATCH_LIMIT = 15
 _ERRORS = {
     "FileNotFoundError": FileNotFoundError, "FileExistsError": FileExistsError,
@@ -92,6 +92,8 @@ class Server:
             return await self._copy_operation(method[5:], params)
         if method == "list_many":
             return await self._list_many(**params)
+        if method == "set_created_at":
+            return await self._set_created_at(**params)
         if method == "read":
             data = bytearray()
             async with aclosing(iter_backend(self.backend, params["path"])) as chunks:
@@ -122,6 +124,14 @@ class Server:
             self._mutations[key] = (fingerprint, task)
         return await asyncio.shield(task)
 
+    async def _set_created_at(self, path, created_at=None):
+        return await preserve_created_at(self.backend, path, created_at)
+
+    async def _copy_mkdir(self, path, created_at=None):
+        entry = await self.backend.mkdir(path)
+        await self._set_created_at(path, created_at)
+        return entry
+
     async def _copy_operation(self, method, params):
         copies = self._copies
         if copies is None:
@@ -129,8 +139,10 @@ class Server:
         with copies.context():
             if method == "list":
                 return await self._list_many(**params)
-            if method in ("stat", "mkdir"):
-                return await getattr(self.backend, method)(**params)
+            if method == "stat":
+                return await self.backend.stat(**params)
+            if method == "mkdir":
+                return await self._copy_mkdir(**params)
             if method == "limit":
                 return copies.parallel
             if method in ("poll", "close", "end"):
@@ -349,6 +361,9 @@ class RemoteBackend:
 
     async def mkdir(self, path, *, mutation_id=None):
         return await self._call("mkdir", path=path, mutation_id=mutation_id)
+
+    async def set_created_at(self, path, created_at):
+        return await self._call("set_created_at", path=path, created_at=created_at)
 
     async def remove(self, path, *, mutation_id=None):
         return await self._call("remove", path=path, mutation_id=mutation_id)

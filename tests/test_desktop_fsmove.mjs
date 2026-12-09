@@ -302,6 +302,7 @@ test("a legacy copy resumes with conversion enabled and obtains missing MIME fro
   f.file(destination + "/Done", "already copied");
   f.file(source + "/Report", "native");
   f.entries.get(source + "/Report").mime_type = "application/vnd.google-apps.document";
+  f.entries.get(source + "/Report").created_at = "2017-02-03T08:09:10Z";
   const copy = f.newCopy();
   await copy.create(source, destination);
   const job = copy.job;
@@ -319,10 +320,40 @@ test("a legacy copy resumes with conversion enabled and obtains missing MIME fro
     assert.ok(options.export_mime_type.endsWith("wordprocessingml.document"));
     yield encode("office");
   };
+  const call = f.peer.call;
+  const creationRequests = [];
+  f.peer.call = (method, params) => {
+    if (method === "set_created_at") return creationRequests.push(params);
+    return call(method, params);
+  };
   const result = await f.newCopy().run(signal(), unexpectedConflict);
   assert.deepEqual(f.commits, [destination + "/Report.docx"]);
   assert.equal(result.done.bytes, 20);
   assert.equal(result.log.convertGoogleApps, true);
+  assert.deepEqual(creationRequests, [{path: destination + "/Report.docx", created_at: undefined}]);
+});
+
+test("copy keeps creation dates on exported files and new folders", async () => {
+  const f = fixture();
+  const original = "2017-02-03T08:09:10Z";
+  f.directory(source + "/new");
+  f.directory(source + "/existing");
+  f.directory(destination + "/existing");
+  f.file(source + "/new/Report", "sample");
+  for (const path of ["/new", "/existing", "/new/Report"]) f.entries.get(source + path).created_at = original;
+  f.entries.get(source + "/new/Report").mime_type = "application/vnd.google-apps.document";
+  const call = f.peer.call;
+  f.peer.call = (method, params) => {
+    if (method === "set_created_at") {
+      f.entries.get(params.path).created_at = params.created_at;
+      return true;
+    }
+    return call(method, params);
+  };
+  await f.newCopy().run(signal(), unexpectedConflict, {source, destination});
+  assert.equal(f.entries.get(destination + "/new").created_at, original);
+  assert.equal(f.entries.get(destination + "/new/Report.docx").created_at, original);
+  assert.equal(f.entries.get(destination + "/existing").created_at, undefined);
 });
 
 test("OneDrive targets use compatible names for exports and nested folders without merging source collisions", async () => {

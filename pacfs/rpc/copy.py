@@ -7,7 +7,7 @@ from tempfile import TemporaryFile
 from time import monotonic
 from urllib.parse import quote
 
-from ..backends import ConflictError
+from ..backends import ConflictError, preserve_created_at
 from ..backends.drive import DriveBackend, DriveCopyCache, DriveExportError, drive_copy_cache
 from ..drive import DriveError
 from ..drive._http import DriveResponseError, observe_throttle
@@ -60,7 +60,7 @@ class _Fingerprint:
 
 
 class _Copy:
-    def __init__(self, copies, source, target, entry_ids, before, export_mime_type, version, create_only):
+    def __init__(self, copies, source, target, entry_ids, before, export_mime_type, version, create_only, created_at):
         self.copies = copies
         self.source = source
         self.target = target
@@ -69,6 +69,7 @@ class _Copy:
         self.mime = export_mime_type
         self.version = version
         self.create_only = create_only
+        self.created_at = created_at
         self.task = None
         self.changed = asyncio.Event()
         self.state = "preparing"
@@ -245,7 +246,7 @@ class _Copy:
                     raise DriveError(response.status, "OneDrive did not finalize the upload session")
                 self.upload_url = None
                 self.uploaded = self.size
-                backend._remember_child(self.parent, response.json())
+                item = response.json()
             elif self.upload_client:
                 async def uploaded(progress):
                     self.uploaded = progress.completed
@@ -256,12 +257,16 @@ class _Copy:
                         self.upload_path, self.file.read(), "application/octet-stream", "fail", uploaded
                     )
                 )
-                backend._remember_child(self.parent, item)
             else:
                 self.file.seek(0)
                 async with aclosing(source_chunks(self.file, CHUNK_SIZE)) as chunks:
                     await write_backend(backend, real, chunks, version=self.version, create_only=self.create_only)
                 self.uploaded = self.size
+            if self.upload_client:
+                backend._remember_child(self.parent, item)
+                await preserve_created_at(backend, real, self.created_at, item=item)
+            else:
+                await preserve_created_at(backend, real, self.created_at)
         except Exception:
             if self.parent is not None:
                 backend._invalidate_listing(self.parent)
@@ -314,7 +319,7 @@ class Copies:
             drive_copy_cache.reset(cache)
 
     def start(self, transfer_id, source, target, before, *, entry_ids=(), export_mime_type=None,
-              version=None, create_only=False):
+              version=None, create_only=False, created_at=None):
         if not isinstance(transfer_id, str) or not 1 <= len(transfer_id) <= 128:
             raise ValueError("Invalid copy transfer ID")
         if transfer_id in self.stages or len(self.stages) >= _MAX_PARALLEL:
@@ -327,7 +332,7 @@ class Copies:
         self.backend._copy_source(source, entry_ids)
         self.backend._copy_target(target)
         stage = self.stages[transfer_id] = _Copy(
-            self, source, target, entry_ids, before, export_mime_type, version, create_only
+            self, source, target, entry_ids, before, export_mime_type, version, create_only, created_at
         )
         self._schedule(stage, stage.prepare)
 

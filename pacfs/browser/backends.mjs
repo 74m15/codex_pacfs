@@ -113,7 +113,8 @@ export class IndexedDBBackend {
       if (createOnly && current) throw new FsError("FileExistsError", key);
       if (version != null && version !== current?.version) throw new FsError("ConflictError", key);
       if (current?.kind === "directory") throw new FsError("IsADirectoryError", key);
-      const entry = file(nameOf(key), blob.size, crypto.randomUUID());
+      const entry = {...file(nameOf(key), blob.size, crypto.randomUUID()),
+        created_at: current?.created_at ?? new Date().toISOString()};
       await request(entries.put(entry, key));
       await request(data.put(blob, key));
       return entry;
@@ -125,9 +126,19 @@ export class IndexedDBBackend {
     return this.#transaction("readwrite", async entries => {
       await this.#directory(entries, parentOf(key));
       if (await request(entries.get(key))) throw new FsError("FileExistsError", key);
-      const entry = directory(nameOf(key));
+      const entry = {...directory(nameOf(key)), created_at: new Date().toISOString()};
       await request(entries.put(entry, key));
       return entry;
+    });
+  }
+
+  setCreatedAt(path, timestamp) {
+    if (typeof timestamp !== "string" || !Number.isFinite(Date.parse(timestamp))) return false;
+    const key = writablePath(path);
+    return this.#transaction("readwrite", async entries => {
+      const entry = await this.#entry(entries, key);
+      await request(entries.put({...entry, created_at: timestamp}, key));
+      return true;
     });
   }
 

@@ -2,6 +2,7 @@ import hashlib
 import os
 from pathlib import Path
 import tempfile
+from datetime import datetime, timezone
 
 from . import ConflictError
 from ..paths import segments
@@ -39,8 +40,11 @@ class LocalBackend:
                 for chunk in iter(lambda: stream.read(CHUNK_SIZE), b""):
                     digest.update(chunk)
             version = digest.hexdigest()
-        return {"name": file.name, "kind": "directory" if directory else "file",
-                "size": None if directory else stat.st_size, "version": version}
+        entry = {"name": file.name, "kind": "directory" if directory else "file",
+                 "size": None if directory else stat.st_size, "version": version}
+        if (birthtime := getattr(stat, "st_birthtime", None)) is not None:
+            entry["created_at"] = datetime.fromtimestamp(birthtime, timezone.utc).isoformat()
+        return entry
 
     async def stat(self, path):
         return self._entry(self._path(path))

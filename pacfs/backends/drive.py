@@ -77,6 +77,14 @@ class DriveBackend:
             raise DriveResponseError("Drive item metadata contains an invalid size") from error
         entry = {"name": _name(item["name"]), "kind": "directory" if directory else "file",
                  "size": size, "version": None}
+        if self.client.provider == "microsoft":
+            filesystem_info = item.get("fileSystemInfo")
+            original = filesystem_info.get("createdDateTime") if isinstance(filesystem_info, dict) else None
+            created_at = original or item.get("createdDateTime")
+        else:
+            created_at = item.get("createdTime")
+        if isinstance(created_at, str) and created_at:
+            entry["created_at"] = created_at
         mime_type = item.get("mimeType")
         if not directory and mime_type and mime_type.startswith("application/vnd.google-apps."):
             entry["mime_type"] = mime_type
@@ -249,12 +257,36 @@ class DriveBackend:
         parent, name = await self._parent(path)
         item = await self.client._child(parent, name)
         if item is None:
-            return self._entry(await self.client.create_file(name, data, parent))
+            child = await self.client.create_file(name, data, parent)
+            self._remember_child(parent, child)
+            return self._entry(child)
         if create_only:
             raise FileExistsError(path)
         if self.client._is_folder(item):
             raise IsADirectoryError(path)
-        return self._entry(await self.client.write_file(item["id"], data))
+        child = await self.client.write_file(item["id"], data)
+        self._remember_child(parent, child)
+        return self._entry(child)
+
+    async def set_created_at(self, path, created_at, *, item=None):
+        if item is None:
+            item = await self._resolve(segments(path))
+        else:
+            self._check_identity(item)
+        if self.client.provider == "microsoft":
+            info = {"createdDateTime": created_at}
+            filesystem_info = item.get("fileSystemInfo")
+            modified = filesystem_info.get("lastModifiedDateTime") if isinstance(filesystem_info, dict) else None
+            if modified is not None:
+                info["lastModifiedDateTime"] = modified
+            metadata = {"fileSystemInfo": info}
+        else:
+            metadata = {"createdTime": created_at}
+        result = await self.client.update_metadata(item["id"], metadata)
+        parent = self.client._parent_id(item)
+        if parent is not None and isinstance(result, dict):
+            self._remember_child(parent, {**item, **result})
+        return True
 
     async def mkdir(self, path):
         parent, name = await self._parent(path)

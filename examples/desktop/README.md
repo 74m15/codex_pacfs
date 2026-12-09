@@ -268,6 +268,14 @@ primo lo conserva e gli altri ricevono un progressivo, per esempio
 `foto (1).jpg`, `foto (2).jpg` o `Album (1)`. Il progressivo evita i
 nomi già occupati nella stessa cartella sorgente.
 
+FSmove salva nell'inventario la data di creazione disponibile e cerca
+di conservarla per i file copiati e le cartelle che crea. Per una voce
+senza data, anche nelle copie già avviate, usa l'istante corrente. Se
+il backend respinge il metadato o usa una data propria, la copia
+prosegue con la data assegnata dalla destinazione. Su OneDrive il
+timestamp originale è disponibile in `fileSystemInfo.createdDateTime`.
+Il campo `driveItem.createdDateTime` indica la creazione nel servizio.
+
 **Converti Google Apps** è attivo per impostazione predefinita, anche
 per i checkpoint creati prima dell'aggiunta dell'opzione. Converte
 Documenti, Fogli e Presentazioni Google in Word (`.docx`), Excel
