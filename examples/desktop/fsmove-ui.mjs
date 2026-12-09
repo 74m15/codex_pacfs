@@ -177,6 +177,7 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
   const dashboard = select(".fsmove-dashboard");
   const times = select(".fsmove-times");
   const dialog = select(".fsmove-conflict");
+  const stopDialog = select(".fsmove-stop-confirmation");
   const dialogButtons = [...dialog.querySelectorAll("button")];
   const actions = select(".fsmove-actions");
   const controls = select(".fsmove-controls");
@@ -229,6 +230,7 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
     control("log").hidden = !hasLog && !active;
     control("log").disabled = !ready || !hasLog;
     actions.hidden = controls.hidden && control("log").hidden;
+    if (stopDialog.open && (failed || (!active && !job))) stopDialog.close();
   }
 
   function renderMetrics(values) {
@@ -302,6 +304,7 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
       if (dialog.open) dialog.close();
       return;
     }
+    if (stopDialog.open) return;
     const {id, problem, target, overwrite, directory, message: error} = request;
     control("dialog-title").textContent = error ? "Errore di FSmove"
       : problem ? "Errore durante la copia" : "Conflitto a destinazione";
@@ -408,7 +411,7 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
   }
 
   async function discard() {
-    if (clearing || closed || failed) return;
+    if (clearing || closed || failed || (!active && !job)) return;
     clearing = true;
     pause();
     message("Interruzione della copia…");
@@ -438,7 +441,19 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
 
   control("start").onclick = control("resume").onclick = () => { void start(); };
   control("pause").onclick = pause;
-  control("stop").onclick = control("discard").onclick = () => { void discard(); };
+  control("stop").onclick = control("discard").onclick = () => {
+    if (!stopDialog.open && !clearing && !closed && !failed && (active || job)) stopDialog.showModal();
+  };
+  stopDialog.querySelector("form").onsubmit = event => {
+    if (event.submitter?.value !== "stop") return;
+    event.preventDefault();
+    stopDialog.close();
+    showDialog(null);
+    void discard();
+  };
+  stopDialog.addEventListener("close", () => {
+    if (!clearing && dialogRequest) showDialog(dialogRequest);
+  });
   control("log").onclick = async () => {
     try {
       const {result: log, error} = await worker.request("log");
@@ -502,13 +517,16 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
   });
   return {
     focus() {
-      if (!dialog.open) (startupPrompt ? control("resume") : setup.hidden ? panel : source).focus();
+      if (!dialog.open && !stopDialog.open) {
+        (startupPrompt ? control("resume") : setup.hidden ? panel : source).focus();
+      }
     },
     get running() { return Boolean(active) || clearing; },
     close() {
       closed = true;
       worker?.send("pause");
       showDialog(null);
+      if (stopDialog.open) stopDialog.close();
       pick.close();
       leave();
       return connection;

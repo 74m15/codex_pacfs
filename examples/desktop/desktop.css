@@ -259,13 +259,13 @@ dialog p { overflow-wrap: anywhere; }
 .fsmove-timing-note { color: #efc682; font-size: .82rem; margin: .4rem 0 0; }
 .fsmove-resume p, .fsmove-status { overflow-wrap: anywhere; }
 .fsmove-resume p { margin: 0 0 .45rem; }
-.fsmove-conflict { max-height: 80dvh; overflow: auto; }
-.fsmove-conflict::backdrop { backdrop-filter: none; }
-.fsmove-conflict p { margin: .55rem 0; }
+.fsmove-modal { max-height: 80dvh; overflow: auto; }
+.fsmove-modal::backdrop { backdrop-filter: none; }
+.fsmove-modal p { margin: .55rem 0; }
 .fsmove-problem-path { padding: .45rem .6rem; border: 1px solid var(--line); border-radius: 6px; background: #111b27; font-family: ui-monospace, monospace; font-size: .82rem; }
-.fsmove-conflict .dialog-actions { margin-top: .85rem; }
+.fsmove-modal .dialog-actions { margin-top: .85rem; }
 @supports (position-area: center) {
-  .fsmove-conflict { position-anchor: --fsmove; position-area: center; inset: auto; }
+  .fsmove-modal { position-anchor: --fsmove; position-area: center; inset: auto; }
 }
 .fsmove [data-error="true"] { color: #ffc0b7; }
 .fsmove-tree { min-height: 7rem; max-height: 38dvh; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: .35rem; }

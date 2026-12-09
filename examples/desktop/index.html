@@ -137,7 +137,7 @@
         </div>
         <button type="button" data-move-log hidden>Scarica log della copia</button>
       </footer>
-      <dialog class="fsmove-conflict" aria-labelledby="fsmove-conflict-title">
+      <dialog class="fsmove-modal fsmove-conflict" aria-labelledby="fsmove-conflict-title">
         <h2 id="fsmove-conflict-title" data-move-dialog-title></h2>
         <p data-move-dialog-message></p>
         <p class="fsmove-problem-path" data-move-dialog-source hidden></p>
@@ -148,6 +148,15 @@
           <button value="overwrite">Sovrascrivi</button>
           <button value="pause" class="primary">Metti in pausa</button>
           <button value="dismiss" class="primary">Chiudi</button>
+        </form>
+      </dialog>
+      <dialog class="fsmove-modal fsmove-stop-confirmation" aria-labelledby="fsmove-stop-title"
+        aria-describedby="fsmove-stop-description">
+        <h2 id="fsmove-stop-title">Interrompere la copia?</h2>
+        <p id="fsmove-stop-description">Il checkpoint verrà eliminato. I file e le cartelle già copiati resteranno a destinazione.</p>
+        <form class="inline dialog-actions" method="dialog">
+          <button value="cancel" class="primary" autofocus>Annulla</button>
+          <button value="stop">Interrompi copia</button>
         </form>
       </dialog>
       <dialog class="fsmove-picker" aria-label="Selezione cartella VFS">

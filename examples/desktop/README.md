@@ -362,8 +362,9 @@ e i metadati che differiscono. Puoi saltare il file o sospendere la copia.
   **Continua copia** o **Interrompi copia**. Durante la preparazione, il
   checkpoint conserva ogni gruppo di cartelle completato e permette di
   ricostruire la coda. Durante la copia, conserva gli elementi completati.
-- **Stop** scarta il trasferimento parziale, cancella il database della
-  copia e torna al setup. I file e le cartelle già completati restano
+- **Stop** e **Interrompi copia** aprono una richiesta di conferma. Dopo
+  la conferma FSmove scarta il trasferimento parziale, cancella il database
+  della copia e torna al setup. I file e le cartelle già completati restano
   disponibili. Se il salvataggio di un file è già in corso, viene
   atteso il suo esito prima della pulizia.
 
