@@ -7,7 +7,7 @@ from ._progress import ProgressCallback, notify
 from ._search import filter_items, search_checks
 
 _DRIVE = "/v1.0/me/drive"
-_CHUNK_SIZE = 10 * 320 * 1024
+_CHUNK_SIZE = 32 * 320 * 1024
 _SIMPLE_UPLOAD_LIMIT = 10 * 1024 * 1024
 
 

@@ -280,6 +280,25 @@ function validPending(pending, job) {
   return Number.isSafeInteger(pending.size) && pending.size >= 0 && typeof pending.fingerprint === "string";
 }
 
+// A slow file can stay open while many later ones finish. Store consecutive
+// completions as ranges, so the checkpoint stays small.
+function completeIndex(ranges, index) {
+  const result = [...ranges];
+  const position = result.findIndex(([, end]) => end >= index);
+  if (position === -1) result.push([index, index + 1]);
+  else {
+    const [start, end] = result[position];
+    if (index + 1 < start) result.splice(position, 0, [index, index + 1]);
+    else {
+      const newEnd = Math.max(end, index + 1);
+      if (result[position + 1]?.[0] === newEnd) {
+        result.splice(position, 2, [Math.min(start, index), result[position + 1][1]]);
+      } else result[position] = [Math.min(start, index), newEnd];
+    }
+  }
+  return result;
+}
+
 function validateJob(job) {
   if (job?.format !== 1 || typeof job.id !== "string" || !/^[a-f0-9-]{36}$/.test(job.id) ||
       !["scan", "copy", "discard"].includes(job.phase) ||
@@ -306,10 +325,27 @@ function validateJob(job) {
     if (typeof job.files !== "object" || Array.isArray(job.files)) throw new Error("Archivio trasferimenti non valido.");
     for (const [key, file] of Object.entries(job.files)) {
       const index = Number(key);
-      if (!Number.isInteger(index) || String(index) !== key || index < job.next || index >= job.next + 3 ||
+      if (!Number.isSafeInteger(index) || String(index) !== key || index < job.next ||
           !file || typeof file !== "object" || (file.done != null && typeof file.done !== "boolean") ||
+          (file.done && index === job.next) ||
           (file.pending && !validPending(file.pending, job))) throw new Error("Trasferimento salvato non valido.");
       if (file.target != null) checkTarget(file.target, job);
+    }
+  }
+  const completed = job.completed ?? [];
+  let end = job.next;
+  if (!Array.isArray(completed)) throw new Error("Archivio trasferimenti non valido.");
+  for (const range of completed) {
+    if (!Array.isArray(range) || range.length !== 2 || !range.every(Number.isSafeInteger) ||
+        range[0] <= end || range[1] <= range[0]) throw new Error("Archivio trasferimenti non valido.");
+    end = range[1];
+  }
+  // Older checkpoints persist individual out-of-order completions.
+  job.completed = completed;
+  for (const [index, file] of Object.entries(job.files ?? {})) {
+    if (file.done) {
+      job.completed = completeIndex(job.completed, Number(index));
+      delete job.files[index];
     }
   }
   return job;
@@ -319,6 +355,12 @@ function validateInventory(items, job) {
   if (!Array.isArray(items) || job.next > items.length) throw new Error("Inventario FSmove non valido.");
   for (const index of Object.keys(job.files ?? {})) {
     if (items[index]?.kind !== "file") throw new Error("Trasferimento salvato senza file nell’inventario.");
+  }
+  for (const [start, end] of job.completed ?? []) {
+    if (end > items.length) throw new Error("Trasferimento salvato senza file nell’inventario.");
+    for (let index = start; index < end; index++) {
+      if (items[index]?.kind !== "file") throw new Error("Trasferimento salvato senza file nell’inventario.");
+    }
   }
   for (const [index, item] of items.entries()) {
     if (!item || item.relative === "/" || movePath(item.relative) !== item.relative ||
@@ -460,7 +502,7 @@ export class FSmove {
       this.job);
   }
 
-  async copyFile({source, target, item, before, format, existing, signal, reportBytes, onPending}) {
+  async copyFile({source, target, item, before, format, existing, signal, progress, onPending}) {
     const options = {entry_ids: item.entryIds};
     const transfer_id = crypto.randomUUID();
     const hashes = [];
@@ -480,7 +522,7 @@ export class FSmove {
           const receipt = await this.peer.call("write_chunk", {transfer_id, offset: size, data_b64: encodeBytes(part)});
           size += part.length;
           if (receipt.offset !== size) throw new Error("Blocco di scrittura non confermato.");
-          reportBytes(size);
+          progress(size, 0);
         }
       }
       signal.throwIfAborted();
@@ -498,22 +540,22 @@ export class FSmove {
         error.destinationConflict = ["FileExistsError", "IsADirectoryError", "ConflictError"].includes(error.name);
         throw error;
       }
+      progress(size, size);
       return size;
     } finally {
       await this.peer.call("close_transfer", {transfer_id});
     }
   }
 
-  async copyDirect({source, target, item, before, format, existing, signal, reportBytes, onPending}) {
+  async copyDirect({source, target, item, before, format, existing, signal, progress, onPending}) {
     const transfer_id = crypto.randomUUID();
     const {kind, size, version, mime_type, revision} = before;
     const peer = this.peer;
     async function wait(expected, interruptible) {
-      let bytes = 0;
       while (true) {
         if (interruptible) signal.throwIfAborted();
         const status = await peer.call("copy_poll", {transfer_id});
-        if (status.bytes !== bytes) reportBytes(bytes = status.bytes);
+        progress(status.bytes, status.uploaded ?? (status.state === "done" ? status.bytes : 0));
         if (status.state === "failed") {
           throw new FsError(status.error.kind, status.error.message);
         }
@@ -562,10 +604,11 @@ export class FSmove {
         counts.bytes = size;
         counts.unknown = 0;
       }
-      files[index] = {done: true};
+      delete files[index];
+      const completed = completeIndex(job.completed ?? [], index);
       let next = job.next;
-      while (files[next]?.done) delete files[next++];
-      await this.save({...job, files, next, total, target: next === job.next ? job.target : null,
+      if (completed[0][0] === next) next = completed.shift()[1];
+      await this.save({...job, files, completed, next, total, target: next === job.next ? job.target : null,
         redirects: job.redirects.filter(item => item.end > next),
         done: skip ? job.done : addCounts(job.done, counts),
         skipped: skip ? addCounts(job.skipped, counts) : job.skipped,
@@ -575,7 +618,7 @@ export class FSmove {
     return write;
   }
 
-  async planItem(item, index, signal, resolveConflict, reserved) {
+  async planItem(item, index, signal, resolveConflict, reserved, drain = async () => {}) {
     const job = this.job;
     const directory = item.kind === "directory";
     const source = under(job.source, item.sourceRelative ?? item.relative);
@@ -611,6 +654,8 @@ export class FSmove {
     if (claimed || (existing && !(directory && existing.kind === "directory" && !normalized))) {
       const overwrite = !claimed && !directory && existing.kind === "file" && existing.version != null &&
         this.canOverwrite(target);
+      await drain();
+      signal.throwIfAborted();
       this.clock.stop();
       const decision = await resolveConflict({target, overwrite}, signal);
       signal.throwIfAborted();
@@ -631,78 +676,148 @@ export class FSmove {
     return {source, target, existing, redirect, before, format, mime};
   }
 
-  async copyWindow(items, signal, resolveConflict) {
-    const limit = this.direct ? await this.peer.call("copy_limit") : 1;
-    const start = this.job.next;
-    const plans = [];
+  async transferItem(plan, signal, report) {
+    const {index, item, source, target, format, mime} = plan;
+    try {
+      const copy = this.direct ? this.copyDirect : this.copyFile;
+      const size = await copy.call(this, {...plan, signal,
+        progress: (prepared, uploaded) => {
+          if (prepared === plan.prepared && uploaded === plan.uploaded) return;
+          if (this.isOneDrive(target)) this.oneDriveWritten += uploaded - plan.uploaded;
+          plan.prepared = prepared;
+          plan.uploaded = uploaded;
+          report(source);
+        },
+        onPending: async pending => {
+          plan.checkpoint = true;
+          report(source);
+          try {
+            await this.updateFile(index, {pending});
+          } finally {
+            plan.checkpoint = false;
+            report(source);
+          }
+        }});
+      await this.updateFile(index, {}, {item, size});
+    } catch (error) {
+      if (error instanceof ExportReadError || error.name === "DriveExportError") {
+        signal.throwIfAborted();
+        await this.updateFile(index, {}, {item, skip: true, exportError: {source, target, mime,
+          format: format.mime, error: error.cause?.name ?? error.name, message: error.message}});
+      } else if (!signal.aborted && (error.destinationConflict || error.name === "FileExistsError") &&
+          await statIfPresent(this.peer, target)) {
+        const pending = this.job.files?.[index]?.pending;
+        if (pending && await matchesPending(this.peer, pending, signal)) {
+          await this.updateFile(index, {}, {item, size: pending.size});
+        } else {
+          await this.updateFile(index, {pending: null});
+          return "retry";
+        }
+      } else throw new Error(source + " → " + target + " · " + error.message, {cause: error});
+    }
+  }
+
+  async copyQueue(items, signal, resolveConflict) {
+    const running = new Map();
     const targets = new Set();
     const key = path => this.isOneDrive(path) ? path.toLowerCase() : path;
     const reserved = path => targets.has(key(path));
-    for (let index = start; index < start + limit && items[index]?.kind === "file"; index++) {
-      signal.throwIfAborted();
-      if (index < this.job.next) continue;
-      const item = items[index];
-      const file = this.job.files?.[index];
-      if (file?.done) continue;
-      if (file?.pending) {
-        const {pending} = file;
-        if (pending.target === this.compatibleTarget(pending.target, false) &&
-            await matchesPending(this.peer, pending, signal)) {
-          await this.updateFile(index, {}, {item, size: pending.size});
+    const tasks = () => [...running.values()].map(plan => plan.task);
+    const replan = Symbol();
+    let failure;
+    let retry = false;
+    const waitForSlot = async () => {
+      while (!failure && !retry) {
+        signal.throwIfAborted();
+        const limit = this.direct ? await this.peer.call("copy_limit") : 1;
+        if (running.size < limit) return;
+        await Promise.race(tasks());
+      }
+    };
+    const report = current => {
+      const job = this.job;
+      const active = [...running.values()].filter(plan => plan.index >= job.next &&
+        !job.completed?.some(([start, end]) => plan.index >= start && plan.index < end));
+      let prepared = 0, uploaded = 0, fraction = 0, waitingCheckpoint = 0;
+      for (const plan of active) {
+        uploaded += plan.uploaded;
+        prepared += plan.prepared - plan.uploaded;
+        if (plan.checkpoint) waitingCheckpoint++;
+        const size = plan.format ? plan.prepared : plan.item.size;
+        if (size) fraction += Math.min(plan.uploaded / size, .99);
+      }
+      this.report({phase: "copy", job, entries: items.length, current, uploaded, prepared,
+        waitingCheckpoint, fraction, oneDriveRate: this.oneDriveRate()});
+    };
+
+    try {
+      let index = this.job.next;
+      while (!failure && !retry && items[index]?.kind === "file") {
+        signal.throwIfAborted();
+        if (index < this.job.next || this.job.completed?.some(([start, end]) => index >= start && index < end)) {
+          index++;
           continue;
         }
-        await this.updateFile(index, {pending: null});
+        const item = items[index];
+        const file = this.job.files?.[index];
+        if (file?.pending) {
+          const {pending} = file;
+          if (pending.target === this.compatibleTarget(pending.target, false) &&
+              await matchesPending(this.peer, pending, signal)) {
+            await this.updateFile(index++, {}, {item, size: pending.size});
+            continue;
+          }
+          await this.updateFile(index, {pending: null});
+        }
+        const plan = await this.planItem(item, index, signal, resolveConflict, reserved, async () => {
+          await Promise.all(tasks());
+          if (failure || retry) throw replan;
+        });
+        if (failure || retry) break;
+        signal.throwIfAborted();
+        if (plan.skip) {
+          await this.updateFile(index++, {}, {...plan, item});
+          report(plan.source);
+          continue;
+        }
+        await waitForSlot();
+        signal.throwIfAborted();
+        if (failure || retry) break;
+        Object.assign(plan, {index, item, prepared: 0, uploaded: 0});
+        const targetKey = key(plan.target);
+        targets.add(targetKey);
+        running.set(index, plan);
+        report(plan.source);
+        plan.task = this.transferItem(plan, signal, report).then(result => {
+          if (result === "retry") retry = true;
+        }).catch(error => {
+          failure ??= error;
+        }).finally(() => {
+          targets.delete(targetKey);
+          running.delete(plan.index);
+          report(plan.source);
+        });
+        index++;
       }
-      const plan = await this.planItem(item, index, signal, resolveConflict, reserved);
-      if (plan.skip) await this.updateFile(index, {}, {...plan, item});
-      else {
-        targets.add(key(plan.target));
-        plans.push({...plan, index, item, bytes: 0});
-      }
+    } catch (error) {
+      if (error !== replan) failure ??= error;
+    } finally {
+      await Promise.all(tasks());
     }
-    const report = current => {
-      const active = plans.filter(plan => !plan.finished && plan.index >= this.job.next &&
-        !this.job.files?.[plan.index]?.done);
-      const bytes = active.reduce((sum, plan) => sum + plan.bytes, 0);
-      const fraction = active.reduce((sum, plan) => sum + (!plan.format && plan.item.size
-        ? Math.min(plan.bytes / plan.item.size, .99) : 0), 0);
-      this.report({phase: "copy", job: this.job, entries: items.length, current, bytes, fraction});
-    };
-    const results = await Promise.allSettled(plans.map(async plan => {
-      const {index, item, source, target, format, mime} = plan;
-      report(source);
-      try {
-        const copy = this.direct ? this.copyDirect : this.copyFile;
-        const size = await copy.call(this, {...plan, signal,
-          reportBytes: bytes => { plan.bytes = bytes; report(source); },
-          onPending: pending => this.updateFile(index, {pending})});
-        await this.updateFile(index, {}, {item, size});
-      } catch (error) {
-        if (error instanceof ExportReadError || error.name === "DriveExportError") {
-          signal.throwIfAborted();
-          await this.updateFile(index, {}, {item, skip: true, exportError: {source, target, mime,
-            format: format.mime, error: error.cause?.name ?? error.name, message: error.message}});
-        } else if (!signal.aborted && (error.destinationConflict || error.name === "FileExistsError") &&
-            await statIfPresent(this.peer, target)) {
-          // A competing write may have appeared since planning or a final response may have been lost.
-          const pending = this.job.files?.[index]?.pending;
-          if (pending && await matchesPending(this.peer, pending, signal)) {
-            await this.updateFile(index, {}, {item, size: pending.size});
-          } else await this.updateFile(index, {pending: null});
-        } else throw new Error(source + " → " + target + " · " + error.message, {cause: error});
-      } finally {
-        plan.finished = true;
-        report(source);
-      }
-    }));
     signal.throwIfAborted();
-    const failure = results.find(result => result.status === "rejected");
-    if (failure) throw failure.reason;
+    if (failure) throw failure;
+  }
+
+  oneDriveRate() {
+    if (!this.oneDriveWritten) return 0;
+    const milliseconds = this.elapsed().copy - this.initialCopyTime;
+    return milliseconds > 0 ? this.oneDriveWritten * 1000 / milliseconds : 0;
   }
 
   async run(signal, resolveConflict, paths) {
     if (this.running) throw new Error("Una copia è già in corso.");
     this.running = true;
+    this.oneDriveWritten = 0;
     this.clock.restore();
     this.clock.start(this.job?.phase === "copy" ? "copy" : "scan");
     try {
@@ -713,6 +828,7 @@ export class FSmove {
         await this.create(paths.source, paths.destination, paths.convertGoogleApps);
       }
       this.clock.start(this.job.phase);
+      this.initialCopyTime = this.elapsed().copy;
       const result = await this.runJob(signal, resolveConflict);
       return {...result, timing: this.elapsed()};
     } catch (error) {
@@ -765,7 +881,7 @@ export class FSmove {
       const index = this.job.next;
       const item = items[index];
       if (item.kind === "file") {
-        await this.copyWindow(items, signal, resolveConflict);
+        await this.copyQueue(items, signal, resolveConflict);
       } else {
         const plan = await this.planItem(item, index, signal, resolveConflict, () => false);
         report({phase: "copy", job: this.job, entries: items.length, current: plan.source});
@@ -785,7 +901,7 @@ export class FSmove {
     }
     signal.throwIfAborted();
     const result = this.job;
-    report({phase: "copy", job: result, entries: items.length, current: "Completato"});
+    report({phase: "copy", job: result, entries: items.length, current: "Completato", oneDriveRate: this.oneDriveRate()});
     const log = await this.discard("completata");
     return {...result, log};
   }

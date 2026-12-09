@@ -57,6 +57,7 @@ class _Copy:
         self.changed = asyncio.Event()
         self.state = "preparing"
         self.size = 0
+        self.uploaded = 0
         self.ready = None
         self.error = None
         self.fingerprint = _Fingerprint()
@@ -126,7 +127,8 @@ class _Copy:
                 yield data
 
     async def _stream_upload(self, chunks, total):
-        queue = asyncio.Queue(maxsize=2)
+        # Keep one fragment in the queue while the consumer sends another.
+        queue = asyncio.Queue(maxsize=1)
 
         async def produce():
             block = bytearray()
@@ -158,6 +160,7 @@ class _Copy:
                     )
                     if response.status != 202:
                         raise DriveError(response.status, "Unexpected OneDrive upload status")
+                    self.uploaded = offset + len(chunk)
                 offset += len(chunk)
             if self.last is None:
                 raise ConflictError("Source length changed during copy")
@@ -212,12 +215,16 @@ class _Copy:
                 if response.status not in (200, 201):
                     raise DriveError(response.status, "OneDrive did not finalize the upload session")
                 self.upload_url = None
+                self.uploaded = self.size
                 backend._remember_child(self.parent, response.json())
             elif self.upload_client:
+                async def uploaded(progress):
+                    self.uploaded = progress.completed
+
                 self.file.seek(0)
                 item = await self._write_to_onedrive(
                     self.upload_client._upload(
-                        self.upload_path, self.file.read(), "application/octet-stream", "fail", None
+                        self.upload_path, self.file.read(), "application/octet-stream", "fail", uploaded
                     )
                 )
                 backend._remember_child(self.parent, item)
@@ -225,6 +232,7 @@ class _Copy:
                 self.file.seek(0)
                 async with aclosing(source_chunks(self.file, CHUNK_SIZE)) as chunks:
                     await write_backend(backend, real, chunks, version=self.version, create_only=self.create_only)
+                self.uploaded = self.size
         except Exception:
             if self.parent is not None:
                 backend._invalidate_listing(self.parent)
@@ -250,18 +258,26 @@ class Copies:
         self.stages = {}
         self.cache = DriveCopyCache()
         self.throttled_until = 0
+        self.retry_after = {}
 
     @property
     def parallel(self):
         return 1 if monotonic() < self.throttled_until else _MAX_PARALLEL
 
-    def throttle(self):
-        self.throttled_until = monotonic() + 30
+    def pause_provider(self, provider, delay):
+        now = monotonic()
+        until = max(self.retry_after.get(provider, 0), now + delay)
+        self.retry_after[provider] = until
+        self.throttled_until = max(self.throttled_until, until, now + 30)
+
+    async def wait_for_provider(self, provider):
+        while (delay := self.retry_after.get(provider, 0) - monotonic()) > 0:
+            await asyncio.sleep(delay)
 
     @contextmanager
     def context(self):
         cache = drive_copy_cache.set(self.cache)
-        watch = observe_throttle.set(self.throttle)
+        watch = observe_throttle.set(self)
         try:
             yield
         finally:
@@ -319,7 +335,7 @@ class Copies:
         if stage.state in ("preparing", "committing"):
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(stage.changed.wait(), timeout=0.25)
-        return {"state": stage.state, "bytes": stage.size, "ready": stage.ready,
+        return {"state": stage.state, "bytes": stage.size, "uploaded": stage.uploaded, "ready": stage.ready,
                 "error": stage.error}
 
     def commit(self, transfer_id):
@@ -340,4 +356,3 @@ class Copies:
         await asyncio.gather(*(self.close(key) for key in tuple(self.stages)))
         await self.cache.close()
         self.cache = DriveCopyCache()
-        self.throttled_until = 0

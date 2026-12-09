@@ -7,6 +7,8 @@ from contextvars import ContextVar
 from contextlib import aclosing
 from http.client import IncompleteRead, RemoteDisconnected
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
+from time import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -42,6 +44,18 @@ class _NoRedirect(HTTPRedirectHandler):
 
 _READ_SIZE = 256 * 1024
 observe_throttle = ContextVar("drive_throttle", default=None)
+
+
+def _retry_after(headers):
+    value = next((value.strip() for key, value in headers.items() if key.lower() == "retry-after"), "")
+    if re.fullmatch(r"[0-9]{1,10}", value):
+        return int(value)
+    if value:
+        try:
+            return max(0, parsedate_to_datetime(value).timestamp() - time())
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    return 0
 
 
 def _open_request(method, url, headers, body):
@@ -196,7 +210,10 @@ class Client:
             content_type = "application/json"
         if content_type:
             headers["Content-Type"] = content_type
+        throttle = observe_throttle.get()
         for retry in range(self._max_retries + 1):
+            if throttle is not None:
+                await throttle.wait_for_provider(self.provider)
             attempt_headers = headers.copy()
 
             async def report(completed, total):
@@ -229,8 +246,8 @@ class Client:
                 if 200 <= response.status < 300:
                     return response
                 status = response.status
-                if status == 429 and (observer := observe_throttle.get()) is not None:
-                    observer()
+                if status == 429 and throttle is not None:
+                    throttle.pause_provider(self.provider, _retry_after(response.headers))
                 if retry == self._max_retries or not (
                     status in (401, 408, 429) or 500 <= status < 600
                 ):

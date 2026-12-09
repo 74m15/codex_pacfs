@@ -216,7 +216,8 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
     control("log").disabled = !ready;
   }
 
-  function report({phase, job, entries, current, counts, bytes = 0, fraction = 0}) {
+  function report({phase, job, entries, current, counts, uploaded = 0, prepared = 0, waitingCheckpoint = 0,
+    fraction = 0, oneDriveRate = 0}) {
     if (closed) return;
     if (job && !hasLog) {
       hasLog = true;
@@ -240,7 +241,7 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
       control("skipped").hidden = true;
     } else if (phase === "copy") {
       if (!control("warning").hidden) message("Copia in corso…");
-      lastCopy = {phase, entries};
+      lastCopy = {phase, entries, oneDriveRate};
       const {done, total, skipped} = job;
       const processed = done.dirs + done.files + skipped.dirs + skipped.files;
       const ratio = entries === 0 ? 1 : (processed + fraction) / entries;
@@ -248,10 +249,16 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
       control("percent").textContent = number.format(ratio * 100) + "%";
       control("dirs").textContent = done.dirs + " copiate · " + (total.dirs - done.dirs - skipped.dirs) + " da copiare";
       control("files").textContent = done.files + " copiati · " + (total.files - done.files - skipped.files) + " da copiare";
-      const remaining = Math.max(0, total.bytes - done.bytes - skipped.bytes - bytes);
+      const remaining = Math.max(0, total.bytes - done.bytes - skipped.bytes - uploaded);
       const unknown = total.unknown - skipped.unknown;
-      control("bytes").textContent = formatBytes(done.bytes + bytes) + " copiati · " +
-        formatBytes(remaining) + " da copiare" + (unknown > 0 ? " + file di dimensione ignota" : "");
+      const details = [];
+      if (uploaded) details.push(formatBytes(uploaded) + " confermati nei trasferimenti in corso");
+      if (prepared) details.push(formatBytes(prepared) + " preparati per la scrittura");
+      if (waitingCheckpoint) details.push("Salvataggio checkpoint per " + waitingCheckpoint + " file");
+      if (oneDriveRate) details.push(number.format(oneDriveRate / 1024 ** 2) + " MiB/s medi su OneDrive");
+      control("bytes").textContent = formatBytes(done.bytes) + " copiati · " +
+        formatBytes(remaining) + " da scrivere" + (unknown > 0 ? " + file di dimensione ignota" : "") +
+        (details.length ? " · " + details.join(" · ") : "");
       control("skipped").textContent = "Saltati: " + skipped.dirs + " cartelle, " + skipped.files + " file.";
       control("skipped").hidden = !(skipped.dirs || skipped.files);
     }

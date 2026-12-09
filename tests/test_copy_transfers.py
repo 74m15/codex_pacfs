@@ -3,6 +3,7 @@ import base64
 from hashlib import sha256
 import json
 import unittest
+from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
 from pacfs.drive import GoogleDrive, OneDrive
@@ -29,6 +30,7 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
         self.canceled = asyncio.Event()
         self.block_after_first = False
         self.rate_limited = False
+        self.rate_limit_headers = {}
         self.service = VFSService()
         google = GoogleDrive(lambda _: "test", max_retries=0, transport=self.google)
         microsoft = OneDrive(lambda _: "test", max_retries=0, transport=self.graph)
@@ -48,7 +50,7 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
             return reply(self.root)
         if path.endswith("/files"):
             if self.rate_limited:
-                return reply({}, 429)
+                return Response(429, b"{}", self.rate_limit_headers)
             return reply({"files": [self.source]})
         if path.endswith("/source"):
             return reply(self.source)
@@ -121,15 +123,20 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
     async def test_streams_and_holds_final_fragment_until_commit(self):
         await self.start()
         self.assertTrue(self.connection.busy)
-        receipt = (await self.wait("ready"))["ready"]
+        staged = await self.wait("ready")
+        receipt = staged["ready"]
         self.assertEqual(receipt["size"], len(self.payload))
         hashes = b"".join(sha256(self.payload[i:i + CHUNK_SIZE]).digest()
                           for i in range(0, len(self.payload), CHUNK_SIZE))
         self.assertEqual(receipt["fingerprint"], base64.b64encode(sha256(hashes).digest()).decode())
         self.assertFalse(self.saved)
-        self.assertEqual(b"".join(self.fragments), self.payload[:len(self.payload) // _CHUNK_SIZE * _CHUNK_SIZE])
+        block = 10 * 1024 * 1024
+        self.assertEqual([len(fragment) for fragment in self.fragments], [block, block])
+        self.assertEqual(staged["bytes"], len(self.payload))
+        self.assertEqual(staged["uploaded"], 2 * block)
+        self.assertEqual(b"".join(self.fragments), self.payload[:2 * block])
         await self.request("copy_commit", transfer_id="id")
-        await self.wait("done")
+        self.assertEqual((await self.wait("done"))["uploaded"], len(self.payload))
         self.assertEqual(b"".join(self.fragments), self.payload)
         self.assertEqual(self.calls.count("/drive/v3/files"), 1)
         self.assertEqual(self.calls.count("/v1.0/me/drive/items/target/children"), 1)
@@ -163,3 +170,27 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
                                               "params": {"folders": [{"path": "/google"}]}})
         self.assertIn("error", response)
         self.assertEqual(await self.request("copy_limit"), 1)
+
+    async def test_retry_after_holds_new_requests_to_the_throttled_provider(self):
+        now = 0
+        sleeps = []
+
+        async def sleep(delay):
+            nonlocal now
+            sleeps.append(delay)
+            now += delay
+
+        self.rate_limited = True
+        self.rate_limit_headers = {"Retry-After": "45"}
+        folders = [{"path": "/google"}]
+        with patch("pacfs.rpc.copy.monotonic", side_effect=lambda: now):
+            response = await self.connection.rpc({"id": "list", "jsonrpc": "2.0", "method": "fs.copy_list",
+                                                  "params": {"folders": folders}})
+            self.assertIn("error", response)
+            now = 31
+            self.assertEqual(await self.request("copy_limit"), 1)
+            self.rate_limited = False
+            with patch("pacfs.rpc.copy.asyncio.sleep", side_effect=sleep):
+                await self.request("copy_list", folders=folders)
+            self.assertEqual(sleeps, [14])
+            self.assertEqual(await self.request("copy_limit"), 3)

@@ -102,7 +102,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         upload = "https://upload.example/session"
         transport = ScriptedTransport(
             reply({"uploadUrl": upload}),
-            reply({}, 202), reply({}, 202), reply({}, 202), reply({"id": "file"}, 201),
+            reply({}, 202), reply({"id": "file"}, 201),
             reply({"value": [], "@odata.nextLink": "https://upload.example/unrelated"}),
         )
         client = OneDrive(lambda _: "token", transport=transport)
@@ -117,7 +117,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(offset, len(data))
         with self.assertRaisesRegex(ValueError, "Unexpected authenticated endpoint"):
             _ = [item async for item in client.list_children()]
-        self.assertEqual(len(transport.calls), 6)
+        self.assertEqual(len(transport.calls), 4)
 
     async def test_google_overwrite_uses_existing_id_for_both_upload_modes(self):
         upload_url = "https://www.googleapis.com/upload/drive/v3/files/id?upload_id=session"
@@ -139,7 +139,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         transport = ScriptedTransport(
             reply({"id": "id"}),
             reply({"uploadUrl": "https://upload.example/session"}),
-            *(reply({}, 202) for _ in range(3)),
+            reply({}, 202),
             reply({"id": "id"}, 200),
         )
         client = OneDrive(lambda _: "token", transport=transport)

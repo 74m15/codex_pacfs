@@ -288,7 +288,7 @@ test("Google Apps receive Office names and conversion failures are recorded with
   assert.equal(result.done.unknown, 0);
   assert.equal(result.log.convertGoogleApps, true);
   assert.equal(result.log.outcome, "completata");
-  assert.deepEqual(result.log.exportErrors.map(({source, target, message}) => [source, target, message]), [
+  assert.deepEqual(result.log.exportErrors.map(({source, target, message}) => [source, target, message]).sort(), [
     [source + "/Broken", destination + "/Broken.docx", "HTTP 403 (exportSizeLimitExceeded)"],
     [source + "/Form", destination + "/Form", "Nessun formato di esportazione MS Office disponibile."],
   ]);
@@ -497,9 +497,10 @@ test("a lost commit reply is reconciled from the persisted fingerprint", async (
   assert.deepEqual(f.commits, [destination + "/file"]);
 });
 
-test("direct transfers finish out of order and resume without repeating confirmed files", async () => {
+test("the queue refills past a slow first file and resumes without repeating confirmed files", {timeout: 3000}, async () => {
   const f = fixture();
-  for (const name of ["first", "second", "third"]) f.file(source + "/" + name, name);
+  const names = ["first", "second", "third", "fourth", "fifth", "sixth"];
+  for (const name of names) f.file(source + "/" + name, name);
   const stages = new Map();
   const directCommits = [];
   let maxParallel = 0;
@@ -510,8 +511,8 @@ test("direct transfers finish out of order and resume without repeating confirme
   f.peer.writeFile = async (path, data, options) => {
     await write(path, data, options);
     if (path === checkpoint) {
-      const {files} = JSON.parse(decode(data));
-      if (files?.[1]?.done && files?.[2]?.done) resolve();
+      const {completed} = JSON.parse(decode(data));
+      if (completed?.[0]?.[0] === 1 && completed[0][1] === names.length) resolve();
     }
   };
   f.peer.call = async (method, params) => {
@@ -524,7 +525,7 @@ test("direct transfers finish out of order and resume without repeating confirme
     switch (method) {
       case "copy_start": {
         const data = f.entries.get(params.source).data;
-        const stage = {state: "preparing", bytes: data.length, data};
+        const stage = {state: "preparing", bytes: data.length, uploaded: 0, data};
         stages.set(transfer_id, stage);
         maxParallel = Math.max(maxParallel, stages.size);
         const block = await crypto.subtle.digest("SHA-256", data);
@@ -545,6 +546,7 @@ test("direct transfers finish out of order and resume without repeating confirme
         }
         await write(path, stage.data, {create_only: true});
         directCommits.push(path);
+        stage.uploaded = stage.data.length;
         stage.state = "done";
         break;
       }
@@ -552,18 +554,24 @@ test("direct transfers finish out of order and resume without repeating confirme
       default: assert.fail("Unexpected RPC " + method);
     }
   };
-  const newCopy = () => new FSmove(f.peer, {report() {}, direct: true});
+  const reports = [];
+  const newCopy = () => new FSmove(f.peer, {report: update => reports.push(update), direct: true,
+    isOneDrive: path => path.startsWith(destination + "/")});
   await assert.rejects(newCopy().run(signal(), unexpectedConflict, {source, destination}), /Lost response/);
   assert.equal(maxParallel, 3);
   const resumed = newCopy();
   const job = await resumed.load();
   assert.equal(job.next, 0);
   assert.equal(job.files[0].pending.target, destination + "/first");
-  assert.equal(job.done.files, 2);
+  assert.deepEqual(job.completed, [[1, names.length]]);
+  assert.equal(job.done.files, names.length - 1);
+  assert.ok(reports.some(report => report.prepared > 0 && report.uploaded === 0));
+  assert.ok(reports.some(report => report.waitingCheckpoint > 0));
+  assert.ok(reports.some(report => report.uploaded > 0 && report.oneDriveRate > 0));
   const result = await resumed.run(signal(), unexpectedConflict);
-  assert.equal(result.done.files, 3);
+  assert.equal(result.done.files, names.length);
   assert.equal(directCommits.at(-1), destination + "/first");
-  assert.deepEqual(directCommits.sort(), ["first", "second", "third"].map(name => destination + "/" + name));
+  assert.deepEqual(directCommits.sort(), names.map(name => destination + "/" + name).sort());
   assert.deepEqual(f.commits, []);
 });
 
