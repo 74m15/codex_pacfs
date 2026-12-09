@@ -10,7 +10,7 @@ from contextlib import aclosing
 from uuid import uuid4
 
 from ..backends import BACKEND_METHODS, ConflictError, preserve_created_at
-from ..backends.drive import DriveExportError
+from ..backends.drive import DriveExportError, drive_copy_inventory
 from ..vfs import MountError
 from ..streams import CHUNK_SIZE, iter_backend, validate_chunk_size
 from .copy import Copies, copy_diagnostic
@@ -127,22 +127,23 @@ class Server:
     async def _set_created_at(self, path, created_at=None):
         return await preserve_created_at(self.backend, path, created_at)
 
-    async def _copy_mkdir(self, path, created_at=None):
-        entry = await self.backend.mkdir(path)
-        await self._set_created_at(path, created_at)
-        return entry
-
     async def _copy_operation(self, method, params):
         copies = self._copies
         if copies is None:
             raise NotImplementedError("Direct copy requires a VFS export")
         with copies.context():
             if method == "list":
-                return await self._list_many(**params)
+                token = drive_copy_inventory.set(True)
+                try:
+                    return await self._list_many(**params)
+                finally:
+                    drive_copy_inventory.reset(token)
             if method == "stat":
+                if params.pop("target_lookup", False):
+                    return await copies.target_stat(**params)
                 return await self.backend.stat(**params)
             if method == "mkdir":
-                return await self._copy_mkdir(**params)
+                return await copies.mkdir(**params)
             if method == "limit":
                 return copies.parallel_for(**params) if params else copies.parallel
             if method in ("poll", "close", "end"):
@@ -215,7 +216,8 @@ class Server:
             kind = type(error).__name__
             if code == -32000 and method in _COPY:
                 diagnostic = copy_diagnostic(error)
-                response["error"] = {"code": code, "message": diagnostic["message"], "data": {"kind": kind}}
+                response["error"] = {"code": code, "message": diagnostic["message"],
+                                     "data": {"kind": diagnostic["kind"]}}
             elif isinstance(error, (KeyError, TypeError)):
                 response["error"] = {"code": -32602, "message": "Invalid RPC parameters"}
             elif isinstance(error, DriveExportError):

@@ -10,13 +10,19 @@ from ..drive._http import DriveResponseError
 from ..drive._navigation import AmbiguousPathError
 from ..paths import entry_options, segments
 from ..streams import CHUNK_SIZE, validate_chunk_size
+from . import ConflictError
 
 
 class DriveExportError(OSError):
     """A failure exporting a document, with a diagnostic safe to send over RPC."""
 
 
+class DriveSourceChanged(ConflictError):
+    """Source identity or metadata changed since the copy inventory."""
+
+
 drive_copy_cache = ContextVar("drive_copy_cache", default=None)
+drive_copy_inventory = ContextVar("drive_copy_inventory", default=False)
 
 
 class DriveCopyCache:
@@ -29,19 +35,36 @@ class DriveCopyCache:
         expiry, task = self.entries.get(key, (0, None))
         if task is None or (task.done() and monotonic() >= expiry):
             task = asyncio.create_task(load())
-            self.entries[key] = monotonic() + 15, task
-        self.entries.move_to_end(key)
-        if len(self.entries) > 48:
-            for old, (_, previous) in self.entries.items():
-                if old != key and previous.done():
-                    del self.entries[old]
-                    break
+            self._store(key, task)
+        else:
+            self.entries.move_to_end(key)
         try:
             return await asyncio.shield(task)
         except Exception:
             if self.entries.get(key, (0, None))[1] is task:
                 del self.entries[key]
             raise
+
+    def remember(self, key, value):
+        task = asyncio.get_running_loop().create_future()
+        task.set_result(value)
+        self._store(key, task)
+
+    def recent(self, key):
+        expiry, task = self.entries.get(key, (0, None))
+        if task is not None and task.done() and not task.cancelled() and monotonic() < expiry:
+            if task.exception() is None:
+                return task.result()
+        return None
+
+    def _store(self, key, task):
+        self.entries[key] = monotonic() + 15, task
+        self.entries.move_to_end(key)
+        if len(self.entries) > 48:
+            for old, (_, previous) in self.entries.items():
+                if old != key and previous.done():
+                    del self.entries[old]
+                    break
 
     def invalidate(self, key):
         self.entries.pop(key, None)
@@ -137,6 +160,39 @@ class DriveBackend:
                 raise FileNotFoundError(component)
         return item
 
+    async def _resolve_copy_source(self, parts, entry_ids):
+        """Resolve saved IDs under a verified parent, without listing its children."""
+        entry_options(entry_ids, len(parts))
+        if not entry_ids:
+            return await self._resolve(parts)
+        parent = await self._copy_source_folder(parts[:-1], entry_ids[:-1])
+        if not self.client._is_folder(parent):
+            raise NotADirectoryError(parent["name"])
+        name, item_id = unquote(parts[-1]), entry_ids[-1]
+        microsoft = self.client.provider == "microsoft"
+        children = drive_copy_cache.get().recent((self, parent["id"])) or {}
+        items = children.get(name.casefold() if microsoft else name, ())
+        item = next((child for child in items if child["id"] == item_id
+                     and (not microsoft or self.client._is_folder(child)
+                          or "@microsoft.graph.downloadUrl" in child)), None)
+        if item is None:
+            try:
+                item = await self.client.get_metadata(item_id)
+            except DriveError as error:
+                if error.status == 404:
+                    raise FileNotFoundError(parts[-1]) from error
+                raise
+        self._check_identity(item)
+        if (item["id"] != item_id or self.client._parent_id(item) != parent["id"]
+                or not self.client._same_name(item["name"], name)
+                or item.get("trashed") or "deleted" in item):
+            raise DriveSourceChanged("L’elemento sorgente ha cambiato posizione o nome, oppure è stato eliminato")
+        return item
+
+    async def _copy_source_folder(self, parts, entry_ids):
+        return await drive_copy_cache.get().get((self, "source-folder", parts, tuple(entry_ids)),
+                                                lambda: self._resolve_copy_source(parts, entry_ids))
+
     async def _listed(self, parent_id):
         async def load():
             children = {}
@@ -188,7 +244,9 @@ class DriveBackend:
         return self._entry(await self._resolve(segments(path), entry_ids))
 
     async def list(self, path, *, entry_ids=()):
-        item = await self._resolve(segments(path), entry_ids)
+        inventory = drive_copy_inventory.get()
+        resolve = self._copy_source_folder if inventory else self._resolve
+        item = await resolve(segments(path), entry_ids)
         if not self.client._is_folder(item):
             raise NotADirectoryError(path)
         if drive_copy_cache.get():
@@ -199,6 +257,8 @@ class DriveBackend:
                         async for child in self.client.list_children(item["id"])]
         names = Counter(entry["name"] for entry, _ in children)
         for entry, entry_id in children:
+            if inventory:
+                entry["drive_id"] = entry_id
             # Descendants extend the ID suffix of an already disambiguated directory.
             if entry_ids or names[entry["name"]] > 1:
                 entry["entry_id"] = entry_id

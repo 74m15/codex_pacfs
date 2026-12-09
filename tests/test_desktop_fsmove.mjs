@@ -679,6 +679,81 @@ test("the queue refills past a slow first file and resumes without repeating con
   assert.deepEqual(f.commits, []);
 });
 
+test("direct OneDrive copy keeps source IDs and looks up destinations only on conflict", async () => {
+  const f = fixture();
+  f.directory(source + "/sub");
+  f.directory(destination + "/sub");
+  f.file(source + "/sub/fresh", "new");
+  f.file(source + "/occupied", "source");
+  f.file(destination + "/occupied", "existing data");
+  const stages = new Map();
+  const destinationLookups = [];
+  const attempts = [];
+  const call = f.peer.call;
+  f.peer.call = async (method, params = {}) => {
+    const {path, transfer_id} = params;
+    switch (method) {
+      case "copy_list":
+        return Promise.all(params.folders.map(async folder => {
+          if (folder.path === source + "/sub") assert.deepEqual(folder.entry_ids, ["id-sub"]);
+          return (await call("list", folder)).map(entry => ({...entry, drive_id: "id-" + entry.name}));
+        }));
+      case "copy_stat":
+        if (params.target_lookup) destinationLookups.push(path);
+        else assert.ok(path === source || path === destination, "Unexpected metadata lookup: " + path);
+        return call("stat", {path});
+      case "copy_mkdir":
+        assert.equal(params.optimistic, true);
+        return call("mkdir", {path});
+      case "copy_limit": return 3;
+      case "copy_start": {
+        const data = f.entries.get(params.source).data;
+        const expected = params.source.endsWith("/fresh") ? ["id-sub", "id-fresh"] : ["id-occupied"];
+        assert.deepEqual(params.entry_ids, expected);
+        assert.equal(params.optimistic, true);
+        assert.equal(params.create_only, true);
+        assert.equal(params.before.size, data.length);
+        attempts.push(params.target);
+        const block = await crypto.subtle.digest("SHA-256", data);
+        const fingerprint = encodeBytes(new Uint8Array(await crypto.subtle.digest("SHA-256", block)));
+        stages.set(transfer_id, {state: "ready", bytes: data.length, data,
+          ready: {target: params.target, size: data.length, fingerprint}});
+        return;
+      }
+      case "copy_poll": return stages.get(transfer_id);
+      case "copy_commit": {
+        const stage = stages.get(transfer_id);
+        try {
+          await f.peer.writeFile(stage.ready.target, stage.data, {create_only: true});
+          stage.state = "done";
+        } catch (error) {
+          stage.state = "failed";
+          stage.error = {kind: error.name, message: error.message, operation: "write"};
+        }
+        return;
+      }
+      case "copy_close": stages.delete(transfer_id); return;
+      case "copy_end": return assert.equal(stages.size, 0);
+      default: return call(method, params);
+    }
+  };
+  const choices = [];
+  const copy = new FSmove(f.peer, {report() {}, direct: true, isOneDrive: path => path.startsWith(destination)});
+  await copy.run(signal(), async ({target, overwrite}) => {
+    assert.equal(overwrite, false);
+    choices.push(target);
+    return "rename";
+  }, {source, destination});
+  assert.deepEqual(choices, [destination + "/occupied"]);
+  assert.deepEqual(destinationLookups.sort(),
+    [destination + "/occupied", destination + "/occupied (1)", destination + "/sub"].sort());
+  assert.deepEqual(attempts.sort(),
+    [destination + "/occupied", destination + "/occupied (1)", destination + "/sub/fresh"].sort());
+  assert.equal(decode(f.entries.get(destination + "/occupied").data), "existing data");
+  assert.equal(decode(f.entries.get(destination + "/occupied (1)").data), "source");
+  assert.equal(decode(f.entries.get(destination + "/sub/fresh").data), "new");
+});
+
 test("discard clears the job and leaves completed and pre-existing entries intact", async () => {
   const f = fixture();
   f.file(source + "/first", "done");
@@ -713,6 +788,6 @@ test("copy rejects destinations in the source and refuses a changed source file"
     if (method === "list") f.file(source + "/a", "changed");
     return result;
   };
-  await assert.rejects(copy.run(signal(), unexpectedConflict), /sorgente è cambiata/);
+  await assert.rejects(copy.run(signal(), unexpectedConflict), /sorgente cambiati \(versione\)/);
   assert.equal(f.entries.has(destination + "/a"), false);
 });

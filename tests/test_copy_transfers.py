@@ -80,6 +80,8 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
         parent = {"id": "target", "name": "target", "folder": {}}
         if path.endswith("/root"):
             return reply(root)
+        if path.endswith("/root:/target"):
+            return reply(parent)
         if path.endswith("root-m/children"):
             return reply({"value": [parent]})
         if method == "PATCH":
@@ -203,6 +205,46 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
     async def test_copy_inventory_reads_google_creation_time(self):
         entries = await self.request("copy_list", folders=[{"path": "/google"}])
         self.assertEqual(entries[0][0]["created_at"], CREATED)
+        self.assertEqual(entries[0][0]["drive_id"], "source")
+
+    async def test_copy_reuses_new_target_folder_and_reads_source_by_saved_id(self):
+        entries = await self.request("copy_list", folders=[{"path": "/google"}])
+        before = entries[0][0]
+        await self.request("copy_end")  # Resume with an empty connection cache.
+        self.calls.clear()
+        await self.request("copy_mkdir", path="/onedrive/target/folder", optimistic=True)
+        await self.request("copy_start", transfer_id="id", source="/google/test.bin",
+                           target="/onedrive/target/folder/test.bin", before=before,
+                           entry_ids=[before["drive_id"]], create_only=True, optimistic=True)
+        await self.wait("ready")
+        await self.request("copy_commit", transfer_id="id")
+        await self.wait("done")
+        self.assertEqual(self.calls.count("/v1.0/me/drive/root:/target"), 1)
+        self.assertIn("/v1.0/me/drive/items/folder-id:/test.bin:/createUploadSession", self.calls)
+        self.assertEqual([path for path in self.calls if path.endswith("/children")],
+                         ["/v1.0/me/drive/items/target/children"])  # Folder creation.
+        self.assertNotIn("/drive/v3/files", self.calls)
+        self.assertEqual(b"".join(self.fragments), self.payload)
+        await self.request("copy_close", transfer_id="id")
+
+    async def test_copy_saved_id_requires_the_inventoried_parent_and_revision(self):
+        (entries,) = await self.request("copy_list", folders=[{"path": "/google"}])
+        before = entries[0]
+        await self.request("copy_end")
+        for changes, diagnostic in [({"parents": ["elsewhere"]}, "posizione"),
+                                    ({"parents": ["root-g"], "version": "2"}, "revisione")]:
+            with self.subTest(changes=changes):
+                self.source.update(changes)
+                await self.request("copy_start", transfer_id="id", source="/google/test.bin",
+                                   target="/onedrive/target/test.bin", before=before,
+                                   entry_ids=[before["drive_id"]], create_only=True, optimistic=True)
+                result = await self.request("copy_poll", transfer_id="id")
+                self.assertEqual(result["state"], "failed")
+                self.assertEqual(result["error"]["kind"], "ConflictError")
+                self.assertEqual(result["error"]["operation"], "source_metadata")
+                self.assertIn(diagnostic, result["error"]["message"])
+                self.assertFalse(self.fragments)
+                await self.request("copy_close", transfer_id="id")
 
     async def test_creation_time_write_respects_permissions_and_uses_google_metadata(self):
         new_timestamp = "2021-08-06T09:10:11Z"

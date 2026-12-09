@@ -25,6 +25,15 @@ class OneDrive(Navigation, Client):
             return _DRIVE + "/root"
         return _DRIVE + "/items/" + quote(item_id, safe="")
 
+    def _item_path(self, parent_id, names):
+        if any(name in ("", ".", "..") or any(char in name for char in "/\\\x00") for name in names):
+            raise FileNotFoundError("Invalid OneDrive path component")
+        base = self._item(parent_id)
+        return base + ":/" + "/".join(quote(name, safe="") for name in names) if names else base
+
+    async def _get_path_item(self, parent_id, names):
+        return (await self._request("GET", self._item_path(parent_id, names))).json()
+
     async def create_folder(self, name, parent_id="root", *, conflict_behavior="fail"):
         result = await self._request(
             "POST", self._item(parent_id) + "/children",

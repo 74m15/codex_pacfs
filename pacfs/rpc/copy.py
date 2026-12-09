@@ -5,10 +5,10 @@ from contextlib import aclosing, contextmanager, suppress
 from hashlib import sha256
 from tempfile import TemporaryFile
 from time import monotonic
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from ..backends import ConflictError, preserve_created_at
-from ..backends.drive import DriveBackend, DriveCopyCache, DriveExportError, drive_copy_cache
+from ..backends.drive import DriveBackend, DriveCopyCache, DriveExportError, DriveSourceChanged, drive_copy_cache
 from ..drive import DriveError
 from ..drive._http import DriveResponseError, observe_throttle
 from ..drive._navigation import AmbiguousPathError
@@ -69,6 +69,8 @@ def copy_diagnostic(error):
         message = f"HTTP {error.status}" + (f" ({error.reason})" if error.reason else "")
     elif isinstance(error, AmbiguousPathError):
         message = "More than one Drive item has the same name"
+    elif isinstance(error, DriveSourceChanged):
+        kind, message = "ConflictError", str(error)
     elif isinstance(error, ConflictError):
         message = "The source or destination changed during the copy"
     else:
@@ -102,7 +104,7 @@ class _Fingerprint:
 
 class _Copy:
     def __init__(self, copies, source, target, entry_ids, before, export_mime_type, version, create_only,
-                 created_at, batch_contents):
+                 created_at, batch_contents, optimistic):
         self.copies = copies
         self.source = source
         self.target = target
@@ -113,6 +115,7 @@ class _Copy:
         self.create_only = create_only
         self.created_at = created_at
         self.batch_contents = batch_contents
+        self.optimistic = optimistic
         self.batched = False
         self.task = None
         self.changed = asyncio.Event()
@@ -135,18 +138,24 @@ class _Copy:
         return None if self.mime is not None else self.before.get("size")
 
     @staticmethod
-    def _matches(expected, actual):
-        keys = ("kind", "size", "version", "mime_type", "revision")
-        return all(expected.get(key) == actual.get(key) for key in keys)
+    def _check_source_metadata(expected, actual):
+        fields = {"kind": "tipo", "size": "dimensione", "version": "versione",
+                  "mime_type": "tipo MIME", "revision": "revisione"}
+        changed = [label for key, label in fields.items() if expected.get(key) != actual.get(key)]
+        if changed:
+            raise DriveSourceChanged("Metadati della sorgente cambiati (" + ", ".join(changed) + ")")
 
     async def _read(self):
         export = self.copies.backend
         backend, real, options = export._copy_source(self.source, self.entry_ids)
         if isinstance(backend, DriveBackend):
-            raw = await backend._resolve(segments(real), self.entry_ids)
+            self.operation = "source_metadata"
+            raw = await backend._resolve_copy_source(segments(real), self.entry_ids)
             before = backend._entry(raw)
-            if raw.get("trashed") or before["kind"] != "file" or not self._matches(self.before, before):
-                raise ConflictError("Source changed before copy")
+            if raw.get("trashed") or "deleted" in raw:
+                raise DriveSourceChanged("L’elemento sorgente è stato eliminato")
+            self._check_source_metadata(self.before, before)
+            self.operation = "prepare_transfer"
             if self.mime:
                 data = await backend._read_item(raw, self.mime)
                 for offset in range(0, len(data), CHUNK_SIZE):
@@ -154,19 +163,18 @@ class _Copy:
             else:
                 if backend.client.provider == "microsoft" and "@microsoft.graph.downloadUrl" not in raw:
                     raw = await backend.client.get_metadata(raw["id"])
-                    if not self._matches(before, backend._entry(raw)):
-                        raise ConflictError("Source changed before copy")
+                    self._check_source_metadata(before, backend._entry(raw))
                 async with aclosing(backend.client._read_chunks(raw)) as chunks:
                     async for chunk in chunks:
                         yield chunk
             after = await backend.client.get_metadata(raw["id"])
-            if (not self._matches(before, backend._entry(after))
-                    or any(raw.get(key) != after.get(key) for key in (
+            self._check_source_metadata(before, backend._entry(after))
+            if (any(raw.get(key) != after.get(key) for key in (
                         "id", "name", "mimeType", "parents", "version", "modifiedTime", "eTag"
                     ))
                     or backend.client._parent_id(raw) != backend.client._parent_id(after)
                     or after.get("trashed") or "deleted" in after):
-                raise ConflictError("Source changed during copy")
+                raise DriveSourceChanged("L’elemento sorgente è cambiato durante la lettura")
         else:
             if self.mime is not None:
                 raise DriveExportError("Il mount non supporta l’esportazione Google Drive")
@@ -174,8 +182,7 @@ class _Copy:
                 async for chunk in chunks:
                     yield chunk
             after = await backend.stat(real)
-            if not self._matches(self.before, after):
-                raise ConflictError("Source changed during copy")
+            self._check_source_metadata(self.before, after)
         if self.mime is None and self.before.get("size") not in (None, self.size):
             raise ConflictError("Source length changed during copy")
         if export._copy_source(self.source, self.entry_ids) != (backend, real, options):
@@ -258,9 +265,13 @@ class _Copy:
         backend, real = self.destination
         expected = self.before.get("size")
         if isinstance(backend, DriveBackend) and isinstance(backend.client, OneDrive) and self.create_only:
-            self.parent, name = await backend._parent(real)
             self.upload_client = backend.client
-            self.upload_path = self.upload_client._item(self.parent) + ":/" + quote(name, safe="") + ":"
+            if self.optimistic:
+                self.parent, name = await self.copies.target_parent(backend, real)
+                self.upload_path = self.upload_client._item_path(self.parent, (name,)) + ":"
+            else:
+                self.parent, name = await backend._parent(real)
+                self.upload_path = self.upload_client._item(self.parent) + ":/" + quote(name, safe="") + ":"
 
         self.operation = "prepare_transfer"
         streaming = (self.upload_client is not None and self.mime is None
@@ -285,6 +296,10 @@ class _Copy:
         if self.destination != self.copies.backend._copy_target(self.target):
             raise ConflictError("Destination mount changed during copy")
         backend, real = self.destination
+        if self.optimistic and self.upload_client:
+            parent, _ = await self.copies.target_parent(backend, real)
+            if parent != self.parent:
+                raise ConflictError("Destination folder changed during copy")
         try:
             if self.upload_url:
                 response = await self._write_to_onedrive(
@@ -343,6 +358,7 @@ class Copies:
         self.max_bytes = max_bytes
         self.stages = {}
         self.cache = DriveCopyCache()
+        self.target_folders = DriveCopyCache()
         self.throttled_until = 0
         self.retry_after = {}
         self.concurrency = CopyConcurrency()
@@ -353,6 +369,71 @@ class Copies:
         if client not in self.uploads:
             self.uploads[client] = OneDriveCopyUploads(client, self)
         return self.uploads[client]
+
+    @staticmethod
+    def _onedrive(backend):
+        return isinstance(backend, DriveBackend) and isinstance(backend.client, OneDrive)
+
+    @staticmethod
+    def _target_key(backend, names):
+        return backend, tuple(name.casefold() for name in names)
+
+    async def _target_item(self, backend, names):
+        try:
+            item = await backend.client._get_path_item(backend.root_id, names)
+        except DriveError as error:
+            if error.status == 404:
+                raise FileNotFoundError("/".join(names)) from error
+            raise
+        backend._check_identity(item)
+        if "deleted" in item:
+            raise FileNotFoundError("/".join(names))
+        return item
+
+    async def target_parent(self, backend, real):
+        names = tuple(map(unquote, segments(real)))
+        parents, name = names[:-1], names[-1]
+
+        async def load():
+            return await self._target_item(backend, parents)
+
+        parent = await self.target_folders.get(self._target_key(backend, parents), load)
+        if not backend.client._is_folder(parent):
+            raise NotADirectoryError(real)
+        return parent["id"], name
+
+    async def target_stat(self, path):
+        backend, real = self.backend._copy_target(path)
+        if not self._onedrive(backend):
+            return await self.backend.stat(path)
+        names = tuple(map(unquote, segments(real)))
+        item = await self._target_item(backend, names)
+        if backend.client._is_folder(item):
+            self.target_folders.remember(self._target_key(backend, names), item)
+        return backend._entry(item)
+
+    async def mkdir(self, path, created_at=None, *, optimistic=False):
+        if optimistic:
+            backend, real = self.backend._copy_target(path)
+            if self._onedrive(backend):
+                parent, name = await self.target_parent(backend, real)
+                try:
+                    item = await backend.client.create_folder(name, parent)
+                except DriveError as error:
+                    if error.status == 409:
+                        raise FileExistsError(path) from error
+                    raise
+                entry = backend._entry(item)
+                if entry["kind"] != "directory" or not backend.client._same_name(item["name"], name):
+                    raise DriveResponseError("Unexpected metadata after creating a OneDrive folder")
+                names = tuple(map(unquote, segments(real)))
+                self.target_folders.remember(self._target_key(backend, names), item)
+                backend._remember_child(parent, item)
+                await preserve_created_at(backend, real, created_at, item=item)
+                return entry
+        entry = await self.backend.mkdir(path)
+        await preserve_created_at(self.backend, path, created_at)
+        return entry
 
     @property
     def parallel(self):
@@ -394,13 +475,13 @@ class Copies:
             drive_copy_cache.reset(cache)
 
     def start(self, transfer_id, source, target, before, *, entry_ids=(), export_mime_type=None,
-              version=None, create_only=False, created_at=None, batch_contents=False):
+              version=None, create_only=False, created_at=None, batch_contents=False, optimistic=False):
         if not isinstance(transfer_id, str) or not 1 <= len(transfer_id) <= 128:
             raise ValueError("Invalid copy transfer ID")
         if (not isinstance(before, dict) or before.get("kind") != "file"
                 or (before.get("size") is not None and (type(before["size"]) is not int or before["size"] < 0))
                 or (export_mime_type is not None and (not isinstance(export_mime_type, str) or not export_mime_type))
-                or type(create_only) is not bool or type(batch_contents) is not bool):
+                or any(type(flag) is not bool for flag in (create_only, batch_contents, optimistic))):
             raise ValueError("Invalid source metadata or copy options")
         size = None if export_mime_type is not None else before.get("size")
         if transfer_id in self.stages or len(self.stages) >= self._capacity(size):
@@ -408,7 +489,8 @@ class Copies:
         self.backend._copy_source(source, entry_ids)
         self.backend._copy_target(target)
         stage = self.stages[transfer_id] = _Copy(
-            self, source, target, entry_ids, before, export_mime_type, version, create_only, created_at, batch_contents
+            self, source, target, entry_ids, before, export_mime_type, version, create_only, created_at,
+            batch_contents, optimistic,
         )
         self.peak_active = max(self.peak_active, len(self.stages))
         self._schedule(stage, stage.prepare)
@@ -466,6 +548,7 @@ class Copies:
     async def end(self):
         await asyncio.gather(*(self.close(key) for key in tuple(self.stages)))
         await self.cache.close()
+        await self.target_folders.close()
         self.cache = DriveCopyCache()
         self.concurrency.reset_sample()
         self.uploads.clear()

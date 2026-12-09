@@ -273,7 +273,19 @@ secondo per confrontare due esecuzioni.
 
 Il servizio VFS riutilizza temporaneamente gli elenchi delle cartelle già
 lette e trasferisce il contenuto al suo interno, senza codificarlo in Base64
-tra il servizio e FSmove. Per i file binari di grandi dimensioni con
+tra il servizio e FSmove. L'inventario salva gli ID di file e cartelle
+per Google Drive e OneDrive. Durante la copia il servizio usa gli ID
+per accedere agli elementi e verifica percorso e revisione.
+Le copie salvate con una versione precedente riprendono dallo stesso
+checkpoint e usano i percorsi per le voci prive di ID.
+
+Su OneDrive, FSmove associa le cartelle della sorgente ai percorsi di
+destinazione e riusa gli ID delle cartelle appena create o ritrovate.
+Il servizio tenta la creazione con protezione dalle sovrascritture.
+Quando OneDrive segnala un conflitto, legge l'elemento per nome e
+propone le opzioni disponibili.
+
+Per i file binari di grandi dimensioni con
 destinazione OneDrive, lettura e upload procedono in parallelo con
 frammenti da 10 MiB e una coda di un frammento in attesa per file.
 Con una sorgente leggibile a blocchi e una dimensione nota, questa copia
@@ -336,8 +348,8 @@ contenuto come destinazione per i suoi figli. Per gli altri conflitti
 puoi scegliere **Salta**, **Rinomina copia** o **Sovrascrivi**. La
 sovrascrittura è disponibile per file con versione sui backend in
 memoria e IndexedDB, che possono verificare la versione al salvataggio.
-Se la sorgente cambia rispetto ai metadati registrati, l'app sospende la
-copia e mostra il percorso.
+Se la sorgente cambia rispetto all'inventario, FSmove mostra il percorso
+e i metadati che differiscono. Puoi saltare il file o sospendere la copia.
 
 - **Pausa** o la chiusura della finestra scartano il trasferimento
   parziale e conservano il checkpoint. Riaprendo FSmove puoi scegliere
