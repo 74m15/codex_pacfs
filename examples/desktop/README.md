@@ -37,9 +37,9 @@ usata dal browser, soprattutto se configuri OAuth o vuoi ritrovare le
 preferenze e i dati IndexedDB. Cambiare porta oppure passare da
 `127.0.0.1` a `localhost` cambia l'origine.
 
-[prepare.py](prepare.py) verifica l'archivio pubblico della revisione
-fissata di PyTerm e applica l'adattamento per il desktop alla copia
-generata in `dist/desktop/pyterm/`.
+[prepare.py](prepare.py) scarica e verifica gli archivi pubblici delle
+revisioni fissate di PyTerm e Mandelbrot Explorer. Le copie integrate
+sono generate in `dist/desktop/pyterm/` e `dist/desktop/mandelbrot/`.
 Scarica inoltre WinBox, Tailwind, Lucide e zip.js in `dist/desktop/vendor/`,
 verificando i checksum dichiarati nello script. Puoi riusare un checkout
 locale pulito alla stessa revisione con
@@ -133,17 +133,13 @@ scelta. Per vedere dove ti trovi usa `os.getcwd()`.
 
 ## Mandelbrot Explorer
 
-Mandelbrot Explorer proviene da un repository privato. Per includerlo,
-indica un checkout locale pulito al commit
+La preparazione predefinita include Mandelbrot Explorer. Per riusare i
+sorgenti locali, indica un checkout pulito al commit
 `f8a6e041742f47bcfcf70b9e120ae028a70f6aef`.
 
 ```sh
 python -m examples.desktop.prepare --mandelbrot-checkout /percorso/mandelbrot-set-explorer
 ```
-
-Il desktop mostra la voce di menu quando gli asset sono disponibili in
-`dist/desktop/mandelbrot/`. La preparazione predefinita riusa gli asset
-già presenti in quella cartella.
 
 Apri **PacOS → Mandelbrot Explorer** per esplorare il frattale con zoom,
 cronologia, palette e rendering CPU o WebGL. Se la finestra è già aperta,

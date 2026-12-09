@@ -15,10 +15,12 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parent.parent
+TERMINAL_REPO = "74m15/pyscript-python-terminal"
 TERMINAL_REF = "f6f6949e7665f4198a5aa9d9e8107b506afbd11e"
-TERMINAL_ARCHIVE_URL = "https://codeload.github.com/74m15/pyscript-python-terminal/zip/" + TERMINAL_REF
 TERMINAL_ARCHIVE_SHA256 = "aabf72bec1c80fc7a7d244227ad239dd0c4120bdf2b6d91ae6662078b6a8883b"
+MANDELBROT_REPO = "74m15/mandelbrot-set-explorer"
 MANDELBROT_REF = "f8a6e041742f47bcfcf70b9e120ae028a70f6aef"
+MANDELBROT_ARCHIVE_SHA256 = "47324e021fa60305f4b7ead92832431853c0a28d6448fbe08372d54f2a09a683"
 CDN = "https://cdn.jsdelivr.net/npm/"
 ASSETS = (
     ("winbox.js", "winbox@0.2.82/dist/winbox.bundle.min.js",
@@ -159,16 +161,16 @@ def stage_checkout(staging, name, revision, checkout):
     return target
 
 
-def stage_terminal(staging, checkout):
+def stage_app(staging, name, repo, revision, digest, checkout):
     if checkout is not None:
-        return stage_checkout(staging, "pyterm", TERMINAL_REF, checkout)
-    with urlopen(TERMINAL_ARCHIVE_URL, timeout=30) as response:
+        return stage_checkout(staging, name, revision, checkout)
+    with urlopen(f"https://codeload.github.com/{repo}/zip/{revision}", timeout=30) as response:
         data = response.read()
-    if sha256(data).hexdigest() != TERMINAL_ARCHIVE_SHA256:
-        raise ValueError("Checksum mismatch for the PyTerm archive")
+    if sha256(data).hexdigest() != digest:
+        raise ValueError(f"Checksum mismatch for the {name} archive")
     with ZipFile(BytesIO(data)) as archive:
         archive.extractall(staging)
-    return staging / ("pyscript-python-terminal-" + TERMINAL_REF)
+    return staging / f"{repo.split('/')[-1]}-{revision}"
 
 
 def adapt_mandelbrot(directory):
@@ -224,12 +226,11 @@ def publish_file(path, data):
 def prepare(output, checkout=None, mandelbrot_checkout=None):
     with TemporaryDirectory(prefix="pacfs-desktop-") as temp:
         staging = Path(temp)
-        terminal = stage_terminal(staging, checkout)
+        terminal = stage_app(staging, "pyterm", TERMINAL_REPO, TERMINAL_REF, TERMINAL_ARCHIVE_SHA256, checkout)
+        mandelbrot = stage_app(staging, "mandelbrot", MANDELBROT_REPO, MANDELBROT_REF, MANDELBROT_ARCHIVE_SHA256,
+                               mandelbrot_checkout)
         adapt_terminal(terminal)
-        mandelbrot = None
-        if mandelbrot_checkout is not None:
-            mandelbrot = stage_checkout(staging, "mandelbrot", MANDELBROT_REF, mandelbrot_checkout)
-            adapt_mandelbrot(mandelbrot)
+        adapt_mandelbrot(mandelbrot)
 
         vendor = staging / "vendor"
         vendor.mkdir()
@@ -248,12 +249,11 @@ def prepare(output, checkout=None, mandelbrot_checkout=None):
             archive.writestr("__pyterm__.py",
                              "from vfs_speed import async_main\n\nraise SystemExit(await async_main())\n")
         shutil.copytree(terminal, output / "pyterm", dirs_exist_ok=True)
-        if mandelbrot is not None:
-            shutil.copytree(mandelbrot, output / "mandelbrot", dirs_exist_ok=True)
+        shutil.copytree(mandelbrot, output / "mandelbrot", dirs_exist_ok=True)
         shutil.copytree(vendor, output / "vendor", dirs_exist_ok=True)
         publish_file(output.parent / wheel.name, wheel.read_bytes())
         publish_file(output / benchmark.name, benchmark.read_bytes())
-        build = {"wheel": "../" + wheel.name, "mandelbrot": (output / "mandelbrot" / "index.html").is_file()}
+        build = {"wheel": "../" + wheel.name, "mandelbrot": True}
         publish_file(output / "build.json", (json.dumps(build) + "\n").encode())
         return wheel.name
 
@@ -261,15 +261,12 @@ def prepare(output, checkout=None, mandelbrot_checkout=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--terminal-checkout", type=Path, help="Reuse a clean checkout of the pinned PyTerm revision")
-    parser.add_argument("--mandelbrot-checkout", type=Path, help="Include Mandelbrot Explorer from a clean local checkout")
+    parser.add_argument("--mandelbrot-checkout", type=Path, help="Reuse a clean checkout of the pinned Mandelbrot revision")
     args = parser.parse_args()
     output = PROJECT / "dist" / "desktop"
     wheel = prepare(output, args.terminal_checkout, args.mandelbrot_checkout)
     print(f"PyTerm {TERMINAL_REF[:7]} ready in {output.relative_to(PROJECT)}")
-    if (output / "mandelbrot" / "index.html").is_file():
-        print(f"Mandelbrot Explorer ready in {output.relative_to(PROJECT) / 'mandelbrot'}")
-    else:
-        print("Optional app: use --mandelbrot-checkout to include Mandelbrot Explorer")
+    print(f"Mandelbrot Explorer {MANDELBROT_REF[:7]} ready in {output.relative_to(PROJECT) / 'mandelbrot'}")
     print(f"pacfs wheel ready in dist/{wheel}")
     print("VFS Speed for PyTerm ready in dist/desktop/vfs-speed.zip")
 
