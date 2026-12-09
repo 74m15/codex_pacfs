@@ -77,6 +77,7 @@ const terminals = new Map();
 let terminalNumber = 0;
 let admin, startup, settingsWindow, explorerWindow, speedWindow, speedRun;
 let moveWindow, moveClose;
+let mandelbrotWindow;
 let state = "starting";
 let detail = "";
 let busy = false;
@@ -558,6 +559,28 @@ function terminal({catalog, program, title = "Terminale"} = {}) {
   frame.src = url.href;
 }
 
+function openMandelbrot() {
+  if (mandelbrotWindow) {
+    const {box, focus} = mandelbrotWindow;
+    if (box.min) box.restore();
+    box.focus();
+    focus();
+    return;
+  }
+  const title = "Mandelbrot Explorer";
+  const frame = Object.assign(document.createElement("iframe"), {
+    title, className: "mandelbrot-frame",
+    src: new URL("../../dist/desktop/mandelbrot/index.html", import.meta.url).href,
+  });
+  const focus = () => frame.contentWindow?.focus();
+  const box = taskbar.open(windowOptions(title, frame, 1040, 720), {
+    focus,
+    onclose() { mandelbrotWindow = null; },
+  });
+  mandelbrotWindow = {box, focus};
+  focus();
+}
+
 function explorer(fileExplorer) {
   if (explorerLauncher.disabled) return;
   if (explorerWindow) {
@@ -776,5 +799,6 @@ if (typeof WinBox !== "function") {
   });
   taskbar.bindLauncher(speedLauncher, speed);
   taskbar.bindLauncher(moveLauncher, openMove);
+  taskbar.bindLauncher(document.querySelector("#open-mandelbrot"), openMandelbrot);
   void startService().catch(() => {});
 }

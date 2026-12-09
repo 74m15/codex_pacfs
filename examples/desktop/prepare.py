@@ -1,4 +1,4 @@
-"""Build the pacfs wheel and prepare the pinned PyTerm desktop assets."""
+"""Build the pacfs wheel and prepare the desktop applications and assets."""
 import argparse
 from hashlib import sha256
 import json
@@ -16,6 +16,8 @@ HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parent.parent
 TERMINAL_URL = "https://github.com/74m15/pyscript-python-terminal.git"
 TERMINAL_REF = "f6f6949e7665f4198a5aa9d9e8107b506afbd11e"
+MANDELBROT_URL = "https://github.com/74m15/mandelbrot-set-explorer.git"
+MANDELBROT_REF = "f8a6e041742f47bcfcf70b9e120ae028a70f6aef"
 CDN = "https://cdn.jsdelivr.net/npm/"
 ASSETS = (
     ("winbox.js", "winbox@0.2.82/dist/winbox.bundle.min.js",
@@ -31,7 +33,7 @@ ASSETS = (
 
 def replace_once(text, old, new):
     if text.count(old) != 1:
-        raise ValueError(f"Unexpected PyTerm source around {old[:80]!r}")
+        raise ValueError(f"Unexpected upstream source around {old[:80]!r}")
     return text.replace(old, new)
 
 
@@ -145,6 +147,49 @@ def git(directory, *args):
     return subprocess.check_output(["git", "-C", str(directory), *args], text=True).strip()
 
 
+def stage_app(staging, name, url, revision, checkout):
+    if checkout is None:
+        checkout = staging / (name + "-upstream")
+        checkout.mkdir()
+        git(checkout, "init", "--quiet")
+        git(checkout, "fetch", "--quiet", "--depth=1", url, revision)
+        git(checkout, "checkout", "--quiet", "--detach", "FETCH_HEAD")
+    if git(checkout, "rev-parse", "HEAD") != revision or git(checkout, "status", "--porcelain"):
+        raise ValueError(f"Provide a clean {name} checkout at commit {revision}")
+    target = staging / name
+    for relative in git(checkout, "ls-files").splitlines():
+        item = target / relative
+        item.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(checkout / relative, item)
+    return target
+
+
+def adapt_mandelbrot(directory):
+    index = directory / "index.html"
+    html = index.read_text(encoding="utf-8")
+    html = re.sub(r"<script>\s*window\.onerror=.*?</script>\s*", "", html, count=1, flags=re.S)
+    html = re.sub(r"\s*<!-- puter-pwa: generated, do not edit -->.*?<!-- /puter-pwa -->", "", html, count=1, flags=re.S)
+    html = re.sub(r'\s*<div id="authBox".*?</div>', "", html, count=1, flags=re.S)
+    for line in (
+        '<script src="https://builder.puter.com/runtime.js" defer></script>',
+        '<script src="https://js.puter.com/v2/"></script>',
+    ):
+        html = replace_once(html, line, "")
+    html = replace_once(html, 'src="https://cdn.tailwindcss.com"', 'src="../vendor/tailwind.js"')
+    index.write_text(html.replace("Save to Pictures", "Save PNG as…"), encoding="utf-8")
+
+    app = directory / "js" / "main.js"
+    script = replace_once(app.read_text(encoding="utf-8"),
+                          "https://cdn.jsdelivr.net/npm/lucide@latest/+esm", "../../vendor/lucide.mjs")
+    start = script.index("let saving = false;")
+    end = script.index("/* ------------------------------------------------------------------ resize & animation */", start)
+    script = script[:start] + (HERE / "mandelbrot-save.js").read_text(encoding="utf-8") + "\n" + script[end:]
+    script = replace_once(script,
+                          "if (window.puter) updateAuth(); else $('authText').textContent = 'Cloud storage unavailable';",
+                          "")
+    app.write_text(script, encoding="utf-8")
+
+
 def build_wheel(staging):
     subprocess.run(
         [sys.executable, "-m", "pip", "wheel", "--no-deps", ".", "-w", str(staging)],
@@ -169,26 +214,13 @@ def publish_file(path, data):
             temporary.unlink(missing_ok=True)
 
 
-def prepare(output, checkout=None):
+def prepare(output, checkout=None, mandelbrot_checkout=None):
     with TemporaryDirectory(prefix="pacfs-desktop-") as temp:
         staging = Path(temp)
-        if checkout is None:
-            checkout = staging / "upstream"
-            checkout.mkdir()
-            git(checkout, "init", "--quiet")
-            git(checkout, "fetch", "--quiet", "--depth=1", TERMINAL_URL, TERMINAL_REF)
-            git(checkout, "checkout", "--quiet", "--detach", "FETCH_HEAD")
-        if git(checkout, "rev-parse", "HEAD") != TERMINAL_REF:
-            raise ValueError("Provide the PyTerm checkout at commit " + TERMINAL_REF)
-        if git(checkout, "status", "--porcelain"):
-            raise ValueError("Use a clean checkout of the pinned PyTerm revision")
-        target = staging / "pyterm"
-        # Copy the files tracked at the pinned revision without copying checkout metadata.
-        for name in git(checkout, "ls-files").splitlines():
-            item = target / name
-            item.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(checkout / name, item)
-        adapt_terminal(target)
+        terminal = stage_app(staging, "pyterm", TERMINAL_URL, TERMINAL_REF, checkout)
+        mandelbrot = stage_app(staging, "mandelbrot", MANDELBROT_URL, MANDELBROT_REF, mandelbrot_checkout)
+        adapt_terminal(terminal)
+        adapt_mandelbrot(mandelbrot)
 
         vendor = staging / "vendor"
         vendor.mkdir()
@@ -206,7 +238,8 @@ def prepare(output, checkout=None):
             archive.writestr("__main__.py", "from vfs_speed import main\n\nraise SystemExit(main())\n")
             archive.writestr("__pyterm__.py",
                              "from vfs_speed import async_main\n\nraise SystemExit(await async_main())\n")
-        shutil.copytree(target, output / "pyterm", dirs_exist_ok=True)
+        shutil.copytree(terminal, output / "pyterm", dirs_exist_ok=True)
+        shutil.copytree(mandelbrot, output / "mandelbrot", dirs_exist_ok=True)
         shutil.copytree(vendor, output / "vendor", dirs_exist_ok=True)
         publish_file(output.parent / wheel.name, wheel.read_bytes())
         publish_file(output / benchmark.name, benchmark.read_bytes())
@@ -216,11 +249,13 @@ def prepare(output, checkout=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--terminal-checkout", type=Path, help="Reuse a clean checkout of the pinned revision")
+    parser.add_argument("--terminal-checkout", type=Path, help="Reuse a clean checkout of the pinned PyTerm revision")
+    parser.add_argument("--mandelbrot-checkout", type=Path, help="Reuse a clean checkout of the pinned Mandelbrot revision")
     args = parser.parse_args()
     output = PROJECT / "dist" / "desktop"
-    wheel = prepare(output, args.terminal_checkout)
+    wheel = prepare(output, args.terminal_checkout, args.mandelbrot_checkout)
     print(f"PyTerm {TERMINAL_REF[:7]} ready in {output.relative_to(PROJECT)}")
+    print(f"Mandelbrot Explorer {MANDELBROT_REF[:7]} ready in {output.relative_to(PROJECT) / 'mandelbrot'}")
     print(f"pacfs wheel ready in dist/{wheel}")
     print("VFS Speed for PyTerm ready in dist/desktop/vfs-speed.zip")
 

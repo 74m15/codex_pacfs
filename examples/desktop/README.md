@@ -8,6 +8,7 @@ pagina padre. [PyTerm](https://github.com/74m15/pyscript-python-terminal) · [Wi
 
 - [Preparazione e avvio](#preparazione-e-avvio)
 - [Uso del desktop](#uso-del-desktop)
+- [Mandelbrot Explorer](#mandelbrot-explorer)
 - [Esplora file](#esplora-file)
 - [VFS Speed](#vfs-speed)
 - [FSmove](#fsmove)
@@ -38,6 +39,9 @@ preferenze e i dati IndexedDB. Cambiare porta oppure passare da
 
 [prepare.py](prepare.py) scarica una revisione fissata di PyTerm e applica
 l'adattamento per il desktop alla copia generata in `dist/desktop/pyterm/`.
+Prepara anche Mandelbrot Explorer in `dist/desktop/mandelbrot/` da una
+revisione fissata. Usa `--mandelbrot-checkout /percorso/mandelbrot-set-explorer`
+per riusare un checkout pulito di quella revisione.
 Scarica inoltre WinBox, Tailwind, Lucide e zip.js in `dist/desktop/vendor/`,
 verificando i checksum dichiarati nello script. Puoi riusare un checkout
 locale pulito alla stessa revisione con
@@ -76,7 +80,8 @@ condivisa. Il fallback mostra `MessagePort (JSPI)`.
 ## Uso del desktop
 
 Apri **PacOS** dalla barra superiore per avviare **Terminale**,
-**Impostazioni**, **Esplora file**, **VFS Speed** o **FSmove**.
+**Impostazioni**, **Esplora file**, **VFS Speed**, **FSmove** o
+**Mandelbrot Explorer**.
 Il menu Avvio mostra l'icona e il nome di ogni applicazione.
 Le finestre massimizzate occupano l'area sotto la barra. Seleziona il
 pulsante di una finestra aperta per richiamarla e darle il focus. Ogni
@@ -127,6 +132,14 @@ Il codice può continuare a usare i percorsi interni di PyTerm, come
 `/storage/browser`. I percorsi sotto `/virtual` passano invece al servizio
 del desktop. Dopo `os.chdir()` i percorsi relativi usano la directory
 scelta. Per vedere dove ti trovi usa `os.getcwd()`.
+
+## Mandelbrot Explorer
+
+Apri **PacOS → Mandelbrot Explorer** per esplorare il frattale con zoom,
+cronologia, palette e rendering CPU o WebGL. Se la finestra è già aperta,
+la voce di menu la riporta in primo piano. Usa **Download PNG** per scaricare
+l'immagine o **Save PNG as…** per scegliere una destinazione nei browser
+che offrono il selettore di salvataggio. [Repository di Mandelbrot Explorer](https://github.com/74m15/mandelbrot-set-explorer)
 
 ## Esplora file
 
@@ -423,7 +436,7 @@ del desktop. [Guida SSO di PyTerm](https://github.com/74m15/pyscript-python-term
 | [vfs_speed.py](vfs_speed.py) | Benchmark VT100 di PyTerm sulla proiezione `/virtual`. |
 | [terminal-bridge.mjs](terminal-bridge.mjs) | Richiede al desktop una porta dati e una porta SSO quando PyTerm avvia o riavvia Python. |
 | [auth.mjs](auth.mjs) e [auth-worker.mjs](auth-worker.mjs) | Sessione OAuth della pagina e accesso ai token da `pyterm.sso`. |
-| [prepare.py](prepare.py) | Prepara la copia integrata di PyTerm e gli asset di terze parti. |
+| [prepare.py](prepare.py) | Prepara PyTerm, Mandelbrot Explorer e gli asset di terze parti. |
 
 Il padre convalida l'origine e la finestra che richiede la connessione.
 L'iframe riceve solo le porte del proprio export e del servizio SSO. La
