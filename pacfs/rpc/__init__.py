@@ -144,7 +144,7 @@ class Server:
             if method == "mkdir":
                 return await self._copy_mkdir(**params)
             if method == "limit":
-                return copies.parallel
+                return copies.parallel_for(**params) if params else copies.parallel
             if method in ("poll", "close", "end"):
                 return await getattr(copies, method)(**params)
             return getattr(copies, method)(**params)

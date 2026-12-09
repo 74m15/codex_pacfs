@@ -623,6 +623,7 @@ test("the queue refills past a slow first file and resumes without repeating con
     const {transfer_id, target} = params;
     switch (method) {
       case "copy_start": {
+        assert.equal(params.batch_contents, true);
         const data = f.entries.get(params.source).data;
         const stage = {state: "preparing", bytes: data.length, uploaded: 0, data};
         stages.set(transfer_id, stage);
@@ -646,6 +647,7 @@ test("the queue refills past a slow first file and resumes without repeating con
         await write(path, stage.data, {create_only: true});
         directCommits.push(path);
         stage.uploaded = stage.data.length;
+        stage.batched = true;
         stage.state = "done";
         break;
       }
@@ -656,7 +658,8 @@ test("the queue refills past a slow first file and resumes without repeating con
   const reports = [];
   const newCopy = () => new FSmove(f.peer, {report: update => reports.push(update), direct: true,
     isOneDrive: path => path.startsWith(destination + "/")});
-  await assert.rejects(newCopy().run(signal(), unexpectedConflict, {source, destination}), /Lost response/);
+  await assert.rejects(newCopy().run(signal(), unexpectedConflict, {source, destination, batchContents: true}),
+    /Lost response/);
   assert.equal(maxParallel, 3);
   const resumed = newCopy();
   const job = await resumed.load();
@@ -669,6 +672,8 @@ test("the queue refills past a slow first file and resumes without repeating con
   assert.ok(reports.some(report => report.uploaded > 0 && report.oneDriveRate > 0));
   const result = await resumed.run(signal(), unexpectedConflict);
   assert.equal(result.done.files, names.length);
+  assert.equal(result.log.batchContents, true);
+  assert.equal(result.log.batchedFiles, names.length - 1);
   assert.equal(directCommits.at(-1), destination + "/first");
   assert.deepEqual(directCommits.sort(), names.map(name => destination + "/" + name).sort());
   assert.deepEqual(f.commits, []);

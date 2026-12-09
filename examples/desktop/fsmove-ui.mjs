@@ -224,7 +224,7 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
   }
 
   function report({phase, job, entries, current, counts, uploaded = 0, prepared = 0, waitingCheckpoint = 0,
-    fraction = 0, oneDriveRate = 0}) {
+    fraction = 0, oneDriveRate = 0, fileRate = 0}) {
     if (closed) return;
     if (job && !hasLog) {
       hasLog = true;
@@ -248,14 +248,16 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
       control("skipped").hidden = true;
     } else if (phase === "copy") {
       if (!control("warning").hidden) message("Copia in corso…");
-      lastCopy = {phase, entries, oneDriveRate};
+      lastCopy = {phase, entries, oneDriveRate, fileRate};
       const {done, total, skipped} = job;
       const processed = done.dirs + done.files + skipped.dirs + skipped.files;
       const ratio = entries === 0 ? 1 : (processed + fraction) / entries;
       progress.value = ratio;
       control("percent").textContent = number.format(ratio * 100) + "%";
       control("dirs").textContent = done.dirs + " copiate · " + (total.dirs - done.dirs - skipped.dirs) + " da copiare";
-      control("files").textContent = done.files + " copiati · " + (total.files - done.files - skipped.files) + " da copiare";
+      control("files").textContent = done.files + " copiati · " +
+        (total.files - done.files - skipped.files) + " da copiare" +
+        (fileRate ? " · " + number.format(fileRate) + " file/s medi" : "");
       const remaining = Math.max(0, total.bytes - done.bytes - skipped.bytes - uploaded);
       const unknown = total.unknown - skipped.unknown;
       const details = [];
@@ -324,7 +326,8 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
       try {
         const result = applySnapshot(await worker.request("run", {
           paths: {source: source.value, destination: destination.value,
-            convertGoogleApps: setup.elements.convertGoogleApps.checked}, mounts: getMounts(),
+            convertGoogleApps: setup.elements.convertGoogleApps.checked,
+            batchContents: setup.elements.batchContents.checked}, mounts: getMounts(),
         }));
         if (result.paused) {
           if (lastCopy && job?.phase === "copy") report({...lastCopy, job, current: "In pausa"});
@@ -333,8 +336,9 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
         }
         const errors = result.exportErrors ? " · Errori di esportazione nel log: " + result.exportErrors : "";
         const skipped = result.copyErrors ? " · File saltati per errore: " + result.copyErrors : "";
+        const batched = result.batchedFiles ? " · File scritti in batch: " + result.batchedFiles : "";
         message("Copia completata · " + result.done.files + " file e " + result.done.dirs + " cartelle" +
-          errors + skipped + ".");
+          errors + skipped + batched + ".");
       } catch (error) {
         if (lastCopy && job?.phase === "copy") report({...lastCopy, job, current: "Copia sospesa"});
         if (!failed) message(error.message, true);
@@ -420,6 +424,7 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
           source.value = job.source;
           destination.value = job.destination;
           setup.elements.convertGoogleApps.checked = job.convertGoogleApps;
+          setup.elements.batchContents.checked = job.batchContents;
           startupPrompt = true;
           control("paths").textContent = "Copia salvata da " + job.source + " a " + job.destination + ".";
         } else {

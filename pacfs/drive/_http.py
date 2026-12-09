@@ -196,7 +196,7 @@ class Client:
 
     async def _request(self, method, path, *, params=None, payload=None, body=None,
                        content_type=None, authenticate=True, headers=None, download_progress=None,
-                       stream=False):
+                       stream=False, retry_errors=True):
         url = path if path.startswith("https://") else self.base_url + path
         parts = urlsplit(url)
         if authenticate and (parts.scheme, parts.netloc) != (
@@ -215,7 +215,8 @@ class Client:
         if content_type:
             headers["Content-Type"] = content_type
         throttle = observe_throttle.get()
-        for retry in range(self._max_retries + 1):
+        max_retries = self._max_retries if retry_errors else 0
+        for retry in range(max_retries + 1):
             if throttle is not None:
                 await throttle.wait_for_provider(self.provider)
             attempt_headers = headers.copy()
@@ -244,7 +245,7 @@ class Client:
             except _CallbackError as error:
                 raise error.__cause__ from None
             except (ConnectionError, TimeoutError):
-                if retry == self._max_retries:
+                if retry == max_retries:
                     raise
             else:
                 if 200 <= response.status < 300:
@@ -252,7 +253,7 @@ class Client:
                 status = response.status
                 if status == 429 and throttle is not None:
                     throttle.pause_provider(self.provider, _retry_after(response.headers))
-                if retry == self._max_retries or not (
+                if retry == max_retries or not (
                     status in (401, 408, 429) or 500 <= status < 600
                 ):
                     raise self._response_error(response, token)

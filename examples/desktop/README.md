@@ -255,11 +255,21 @@ fuori dalla sorgente.
 **Start** legge i metadati di un massimo di 15 cartelle in parallelo e
 mostra quante cartelle e file ha rilevato, con il volume dei dati noto
 finora. Tieni aperta l'app mentre prepara l'inventario. Quando salva
-l'inventario in `/documenti/FSmove`, avvia fino a tre file indipendenti.
+l'inventario in `/documenti/FSmove`, avvia tre file indipendenti e
+adatta il parallelismo alla velocità osservata, fino a dieci file.
 Appena si libera un posto avvia il file successivo. Le cartelle vengono
-predisposte prima dei propri file. Se Google Drive o OneDrive risponde con
-HTTP 429 il servizio riduce la coda a un file e rispetta `Retry-After`
-quando il provider lo rende disponibile.
+predisposte prima dei propri file. I trasferimenti con file grandi o di
+dimensione ignota usano fino a tre posti. Il servizio limita a 48 MiB la
+dimensione cumulativa dei file piccoli in preparazione. In caso di
+HTTP 429 riduce la coda a un file e rispetta `Retry-After` quando disponibile.
+
+Per provare l'opzione **Upload in batch su OneDrive (sperimentale)**,
+selezionala prima di avviare la copia. Raggruppa i file da 64 a 512 KiB
+in richieste con al massimo otto file e 2 MiB di contenuto prima della
+codifica Base64url. Se Graph rifiuta il batch come non supportato, FSmove
+passa ai `PUT` individuali. Il log riporta in `batchedFiles` i file
+confermati in batch. Il cruscotto mostra anche i file completati al
+secondo per confrontare due esecuzioni.
 
 Il servizio VFS riutilizza temporaneamente gli elenchi delle cartelle già
 lette e trasferisce il contenuto al suo interno, senza codificarlo in Base64

@@ -1,4 +1,5 @@
-from urllib.parse import quote
+from base64 import urlsafe_b64encode
+from urllib.parse import quote, urlencode
 
 from ._files import Destination, Source, read_source, write_destination
 from ._http import Client, DriveError, DriveResponseError
@@ -9,6 +10,7 @@ from ._search import filter_items, search_checks
 _DRIVE = "/v1.0/me/drive"
 _CHUNK_SIZE = 32 * 320 * 1024
 _SIMPLE_UPLOAD_LIMIT = 10 * 1024 * 1024
+_CONFLICT_BEHAVIOR = "@microsoft.graph.conflictBehavior"
 
 
 class OneDrive(Navigation, Client):
@@ -49,7 +51,7 @@ class OneDrive(Navigation, Client):
         if len(data) <= _SIMPLE_UPLOAD_LIMIT:
             result = await self._request(
                 "PUT", path + "/content",
-                params={"@microsoft.graph.conflictBehavior": conflict_behavior},
+                params={_CONFLICT_BEHAVIOR: conflict_behavior},
                 body=data, content_type=content_type,
             )
             await notify(on_progress, "upload", len(data), len(data))
@@ -63,6 +65,22 @@ class OneDrive(Navigation, Client):
             if result.status in (200, 201):
                 return result.json()
         raise DriveError(202, "OneDrive did not finalize the upload session")
+
+    async def _upload_batch(self, uploads):
+        query = urlencode({_CONFLICT_BEHAVIOR: "fail"})
+        requests = [
+            {"id": str(index), "method": "PUT", "url": path.removeprefix("/v1.0") + "/content?" + query,
+             "headers": {"Content-Type": "application/octet-stream"},
+             "body": urlsafe_b64encode(data).decode("ascii")}
+            for index, (path, data) in enumerate(uploads)
+        ]
+        # A lost envelope response can contain committed writes. Reconcile
+        # from the saved copy checkpoints instead of replaying the POST.
+        response = await self._request("POST", "/v1.0/$batch", payload={"requests": requests}, retry_errors=False)
+        result = response.json()
+        if not isinstance(result, dict) or not isinstance(result.get("responses"), list):
+            raise DriveResponseError("OneDrive batch returned an invalid response")
+        return result["responses"]
 
     async def _upload_session(self, path, conflict_behavior):
         session = await self._request(

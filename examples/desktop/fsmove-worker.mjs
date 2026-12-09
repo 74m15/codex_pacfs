@@ -47,7 +47,7 @@ function snapshot() {
   const job = copy?.job;
   return {job: job ? {phase: job.phase, source: job.source, destination: job.destination,
     total: job.total, done: job.done, skipped: job.skipped, next: job.next,
-    convertGoogleApps: job.convertGoogleApps !== false} : null,
+    convertGoogleApps: job.convertGoogleApps !== false, batchContents: job.batchContents === true} : null,
     timing: copy?.elapsed(), hasLog: Boolean(job || lastLog)};
 }
 
@@ -97,7 +97,8 @@ async function run(paths, configuredMounts) {
     reportTiming();
     const result = await task;
     lastLog = result.log;
-    return {done: result.done, exportErrors: lastLog.exportErrors.length, copyErrors: lastLog.copyErrors.length};
+    return {done: result.done, exportErrors: lastLog.exportErrors.length, copyErrors: lastLog.copyErrors.length,
+      batchedFiles: lastLog.batchedFiles};
   } catch (error) {
     if (error === signal.reason) return {paused: true};
     throw error;

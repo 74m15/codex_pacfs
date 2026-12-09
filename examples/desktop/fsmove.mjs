@@ -324,6 +324,8 @@ function validateJob(job) {
       !Number.isSafeInteger(job.next) || job.next < 0 || !Array.isArray(job.redirects) ||
       ![job.total, job.done, job.skipped].every(validCounts) ||
       (job.convertGoogleApps !== undefined && typeof job.convertGoogleApps !== "boolean") ||
+      (job.batchContents !== undefined && typeof job.batchContents !== "boolean") ||
+      (job.batchedFiles !== undefined && (!Number.isSafeInteger(job.batchedFiles) || job.batchedFiles < 0)) ||
       (job.exportErrors !== undefined && !Array.isArray(job.exportErrors)) ||
       (job.copyErrors !== undefined && !Array.isArray(job.copyErrors)) ||
       (job.scanParts != null && (!Number.isSafeInteger(job.scanParts) || job.scanParts < 0)) ||
@@ -444,7 +446,7 @@ export class FSmove {
     this.job = state;
   }
 
-  async create(source, destination, convertGoogleApps = true) {
+  async create(source, destination, convertGoogleApps = true, batchContents = false) {
     source = movePath(source);
     destination = movePath(destination);
     checkRoots(source, destination);
@@ -457,7 +459,7 @@ export class FSmove {
     const job = {format: 1, id: crypto.randomUUID(), source, destination, phase: "scan",
       next: 0, total: emptyCounts(), done: emptyCounts(), skipped: emptyCounts(),
       redirects: [], pending: null, target: null, scanParts: 0, timing: this.elapsed(),
-      convertGoogleApps: convertGoogleApps !== false, exportErrors: []};
+      convertGoogleApps: convertGoogleApps !== false, batchContents: batchContents === true, exportErrors: []};
     await this.peer.writeFile(checkpoint, encoder.encode(JSON.stringify(job)), {create_only: true});
     this.job = job;
   }
@@ -475,6 +477,7 @@ export class FSmove {
     if (!job) return null;
     return {id: job.id, source: job.source, destination: job.destination,
       outcome: job.outcome ?? "incompleta", convertGoogleApps: job.convertGoogleApps !== false,
+      batchContents: job.batchContents === true, batchedFiles: job.batchedFiles ?? 0,
       totals: job.total, copied: job.done, skipped: job.skipped, timing: this.elapsed(),
       exportErrors: job.exportErrors ?? [], copyErrors: job.copyErrors ?? []};
   }
@@ -571,7 +574,7 @@ export class FSmove {
         throw error;
       }
       progress(size, size);
-      return size;
+      return {size};
     } finally {
       await this.peer.call("close_transfer", {transfer_id});
     }
@@ -599,7 +602,8 @@ export class FSmove {
       signal.throwIfAborted();
       await peer.call("copy_start", {transfer_id, source, target, before: {kind, size, version, mime_type, revision},
         entry_ids: item.entryIds, export_mime_type: format?.mime,
-        create_only: !existing, version: existing?.version, created_at: item.createdAt});
+        create_only: !existing, version: existing?.version, created_at: item.createdAt,
+        batch_contents: this.job.batchContents === true});
       const {ready} = await wait("ready", true);
       signal.throwIfAborted();
       if (!validPending(ready, this.job) || ready.target !== target) throw new Error("Trasferimento non valido.");
@@ -607,13 +611,14 @@ export class FSmove {
       signal.throwIfAborted();
       try {
         await peer.call("copy_commit", {transfer_id});
-        await wait("done", false);
+        const status = await wait("done", false);
+        return {size: ready.size, batched: status.batched === true};
       } catch (error) {
         error.copyOperation ??= "write";
-        error.destinationConflict = ["FileExistsError", "IsADirectoryError", "ConflictError"].includes(error.name);
+        error.destinationConflict = ["FileExistsError", "IsADirectoryError", "ConflictError",
+          "CopyCommitUncertain"].includes(error.name);
         throw error;
       }
-      return ready.size;
     } finally {
       // The service cancels staging and waits for any final commit already sent to the provider.
       await peer.call("copy_close", {transfer_id});
@@ -627,7 +632,7 @@ export class FSmove {
       files[index] = {...files[index], ...update};
       if (!completion) return this.save({...job, files});
 
-      const {item, size, skip, exportError, copyError} = completion;
+      const {item, size, skip, exportError, copyError, batched} = completion;
       const counts = emptyCounts();
       countItem(counts, item);
       const total = {...job.total};
@@ -645,6 +650,7 @@ export class FSmove {
         redirects: job.redirects.filter(item => item.end > next),
         done: skip ? job.done : addCounts(job.done, counts),
         skipped: skip ? addCounts(job.skipped, counts) : job.skipped,
+        batchedFiles: batched ? (job.batchedFiles ?? 0) + 1 : job.batchedFiles,
         exportErrors: exportError ? [...(job.exportErrors ?? []), exportError] : job.exportErrors,
         copyErrors: copyError ? [...(job.copyErrors ?? []), copyError] : job.copyErrors});
     });
@@ -717,7 +723,7 @@ export class FSmove {
     const {index, item, source, target, format, mime} = plan;
     try {
       const copy = this.direct ? this.copyDirect : this.copyFile;
-      const size = await copy.call(this, {...plan, signal,
+      const {size, batched} = await copy.call(this, {...plan, signal,
         progress: (prepared, uploaded) => {
           if (prepared === plan.prepared && uploaded === plan.uploaded) return;
           if (this.isOneDrive(target)) this.oneDriveWritten += uploaded - plan.uploaded;
@@ -736,7 +742,7 @@ export class FSmove {
           }
         }});
       if (!this.direct) await this.preserveCreationTime(target, item);
-      await this.updateFile(index, {}, {item, size});
+      await this.updateFile(index, {}, {item, size, batched});
     } catch (error) {
       if (error instanceof ExportReadError || error.name === "DriveExportError") {
         signal.throwIfAborted();
@@ -772,10 +778,10 @@ export class FSmove {
       if (error instanceof CopyFileError) failedFiles.push({error, index});
       else if (error !== replan) failure ??= error;
     }
-    const waitForSlot = async () => {
+    const waitForSlot = async size => {
       while (!interrupted()) {
         signal.throwIfAborted();
-        const limit = this.direct ? await this.peer.call("copy_limit") : 1;
+        const limit = this.direct ? await this.peer.call("copy_limit", {size: size ?? null}) : 1;
         if (running.size < limit) return;
         await Promise.race(tasks());
       }
@@ -793,7 +799,7 @@ export class FSmove {
         if (size) fraction += Math.min(plan.uploaded / size, .99);
       }
       this.report({phase: "copy", job, entries: items.length, current, uploaded, prepared,
-        waitingCheckpoint, fraction, oneDriveRate: this.oneDriveRate()});
+        waitingCheckpoint, fraction, oneDriveRate: this.oneDriveRate(), fileRate: this.fileRate()});
     };
 
     let index = this.job.next;
@@ -828,7 +834,7 @@ export class FSmove {
           report(plan.source);
           continue;
         }
-        await waitForSlot();
+        await waitForSlot(plan.format ? null : plan.before.size);
         signal.throwIfAborted();
         if (interrupted()) break;
         Object.assign(plan, {index, item, prepared: 0, uploaded: 0});
@@ -874,6 +880,11 @@ export class FSmove {
     return milliseconds > 0 ? this.oneDriveWritten * 1000 / milliseconds : 0;
   }
 
+  fileRate() {
+    const milliseconds = this.elapsed().copy - this.initialCopyTime;
+    return milliseconds > 0 ? (this.job.done.files - this.initialCopiedFiles) * 1000 / milliseconds : 0;
+  }
+
   async run(signal, resolveConflict, paths) {
     if (this.running) throw new Error("Una copia è già in corso.");
     this.running = true;
@@ -885,10 +896,11 @@ export class FSmove {
         this.clock.start("scan");
         if (!paths) throw new Error("Nessuna copia da avviare.");
         signal.throwIfAborted();
-        await this.create(paths.source, paths.destination, paths.convertGoogleApps);
+        await this.create(paths.source, paths.destination, paths.convertGoogleApps, paths.batchContents);
       }
       this.clock.start(this.job.phase);
       this.initialCopyTime = this.elapsed().copy;
+      this.initialCopiedFiles = this.job.done.files;
       const result = await this.runJob(signal, resolveConflict);
       return {...result, timing: this.elapsed()};
     } catch (error) {
@@ -959,7 +971,8 @@ export class FSmove {
     }
     signal.throwIfAborted();
     const result = this.job;
-    report({phase: "copy", job: result, entries: items.length, current: "Completato", oneDriveRate: this.oneDriveRate()});
+    report({phase: "copy", job: result, entries: items.length, current: "Completato",
+      oneDriveRate: this.oneDriveRate(), fileRate: this.fileRate()});
     const log = await this.discard("completata");
     return {...result, log};
   }

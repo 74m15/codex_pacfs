@@ -15,14 +15,55 @@ from ..drive._navigation import AmbiguousPathError
 from ..drive.onedrive import OneDrive, _CHUNK_SIZE, _SIMPLE_UPLOAD_LIMIT
 from ..paths import segments
 from ..streams import CHUNK_SIZE, iter_backend, source_chunks, write_backend
+from .copy_uploads import CopyCommitUncertain, OneDriveCopyUploads
 from .transfers import TransferLimitError
 
-_MAX_PARALLEL = 3
+_MAX_PARALLEL = 10
+_LARGE_FILE_PARALLEL = 3
+_STAGED_BYTES_BUDGET = 48 * 1024 ** 2
+
+
+class CopyConcurrency:
+    """Probe higher concurrency using the rate of completed small copies."""
+
+    def __init__(self):
+        self.limit = _LARGE_FILE_PARALLEL
+        self.previous_rate = None
+        self.reset_sample()
+
+    def reset_sample(self):
+        self.started = None
+        self.samples = 0
+        self.last_observation = None
+
+    def observe(self, now):
+        if self.last_observation is not None and now - self.last_observation > 2:
+            self.reset_sample()
+        self.last_observation = now
+        if self.started is None:
+            self.started = now
+            return
+        self.samples += 1
+        if self.samples < max(6, 2 * self.limit):
+            return
+        rate = self.samples / max(now - self.started, 0.001)
+        if self.previous_rate is None or rate >= self.previous_rate * 1.05:
+            self.limit = min(_MAX_PARALLEL, self.limit + 1)
+        elif rate < self.previous_rate * 0.85:
+            self.limit = max(_LARGE_FILE_PARALLEL, self.limit - 1)
+        self.previous_rate = rate
+        self.started = now
+        self.samples = 0
+
+    def throttled(self):
+        self.limit = max(_LARGE_FILE_PARALLEL, self.limit // 2)
+        self.previous_rate = None
+        self.reset_sample()
 
 
 def copy_diagnostic(error):
     kind = type(error).__name__
-    if isinstance(error, (DriveExportError, DriveResponseError, TransferLimitError)):
+    if isinstance(error, (DriveExportError, DriveResponseError, TransferLimitError, CopyCommitUncertain)):
         message = str(error)
     elif isinstance(error, DriveError):
         message = f"HTTP {error.status}" + (f" ({error.reason})" if error.reason else "")
@@ -60,7 +101,8 @@ class _Fingerprint:
 
 
 class _Copy:
-    def __init__(self, copies, source, target, entry_ids, before, export_mime_type, version, create_only, created_at):
+    def __init__(self, copies, source, target, entry_ids, before, export_mime_type, version, create_only,
+                 created_at, batch_contents):
         self.copies = copies
         self.source = source
         self.target = target
@@ -70,6 +112,8 @@ class _Copy:
         self.version = version
         self.create_only = create_only
         self.created_at = created_at
+        self.batch_contents = batch_contents
+        self.batched = False
         self.task = None
         self.changed = asyncio.Event()
         self.state = "preparing"
@@ -85,6 +129,10 @@ class _Copy:
         self.upload_path = None
         self.parent = None
         self.last = None
+
+    @property
+    def scheduled_size(self):
+        return None if self.mime is not None else self.before.get("size")
 
     @staticmethod
     def _matches(expected, actual):
@@ -252,11 +300,15 @@ class _Copy:
                     self.uploaded = progress.completed
 
                 self.file.seek(0)
-                item = await self._write_to_onedrive(
-                    self.upload_client._upload(
-                        self.upload_path, self.file.read(), "application/octet-stream", "fail", uploaded
+                data = self.file.read()
+                if self.batch_contents:
+                    batch = self.copies.batch_for(self.upload_client)
+                    item, self.batched = await self._write_to_onedrive(batch.upload(self.upload_path, data, uploaded))
+                    self.uploaded = self.size
+                else:
+                    item = await self._write_to_onedrive(
+                        self.upload_client._upload(self.upload_path, data, "application/octet-stream", "fail", uploaded)
                     )
-                )
             else:
                 self.file.seek(0)
                 async with aclosing(source_chunks(self.file, CHUNK_SIZE)) as chunks:
@@ -293,15 +345,38 @@ class Copies:
         self.cache = DriveCopyCache()
         self.throttled_until = 0
         self.retry_after = {}
+        self.concurrency = CopyConcurrency()
+        self.peak_active = 0
+        self.uploads = {}
+
+    def batch_for(self, client):
+        if client not in self.uploads:
+            self.uploads[client] = OneDriveCopyUploads(client, self)
+        return self.uploads[client]
 
     @property
     def parallel(self):
-        return 1 if monotonic() < self.throttled_until else _MAX_PARALLEL
+        return 1 if monotonic() < self.throttled_until else self.concurrency.limit
+
+    def _capacity(self, size):
+        active = [stage.scheduled_size for stage in self.stages.values()]
+        if any(value is None or value > _SIMPLE_UPLOAD_LIMIT for value in [size, *active]):
+            return _LARGE_FILE_PARALLEL
+        if size + sum(active) > _STAGED_BYTES_BUDGET:
+            return len(active)
+        return _MAX_PARALLEL
+
+    def parallel_for(self, size=None):
+        if size is not None and (type(size) is not int or size < 0):
+            raise ValueError("Invalid copy size")
+        return min(self.parallel, self._capacity(size))
 
     def pause_provider(self, provider, delay):
         now = monotonic()
         until = max(self.retry_after.get(provider, 0), now + delay)
         self.retry_after[provider] = until
+        if now >= self.throttled_until:
+            self.concurrency.throttled()
         self.throttled_until = max(self.throttled_until, until, now + 30)
 
     async def wait_for_provider(self, provider):
@@ -319,21 +394,23 @@ class Copies:
             drive_copy_cache.reset(cache)
 
     def start(self, transfer_id, source, target, before, *, entry_ids=(), export_mime_type=None,
-              version=None, create_only=False, created_at=None):
+              version=None, create_only=False, created_at=None, batch_contents=False):
         if not isinstance(transfer_id, str) or not 1 <= len(transfer_id) <= 128:
             raise ValueError("Invalid copy transfer ID")
-        if transfer_id in self.stages or len(self.stages) >= _MAX_PARALLEL:
-            raise TransferLimitError("Too many active copies")
         if (not isinstance(before, dict) or before.get("kind") != "file"
                 or (before.get("size") is not None and (type(before["size"]) is not int or before["size"] < 0))
                 or (export_mime_type is not None and (not isinstance(export_mime_type, str) or not export_mime_type))
-                or type(create_only) is not bool):
+                or type(create_only) is not bool or type(batch_contents) is not bool):
             raise ValueError("Invalid source metadata or copy options")
+        size = None if export_mime_type is not None else before.get("size")
+        if transfer_id in self.stages or len(self.stages) >= self._capacity(size):
+            raise TransferLimitError("Too many active copies or too much data in preparation")
         self.backend._copy_source(source, entry_ids)
         self.backend._copy_target(target)
         stage = self.stages[transfer_id] = _Copy(
-            self, source, target, entry_ids, before, export_mime_type, version, create_only, created_at
+            self, source, target, entry_ids, before, export_mime_type, version, create_only, created_at, batch_contents
         )
+        self.peak_active = max(self.peak_active, len(self.stages))
         self._schedule(stage, stage.prepare)
 
     def _schedule(self, stage, operation):
@@ -362,7 +439,7 @@ class Copies:
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(stage.changed.wait(), timeout=0.25)
         return {"state": stage.state, "bytes": stage.size, "uploaded": stage.uploaded, "ready": stage.ready,
-                "error": stage.error}
+                "error": stage.error, "batched": stage.batched}
 
     def commit(self, transfer_id):
         stage = self._stage(transfer_id)
@@ -376,9 +453,19 @@ class Copies:
         stage = self.stages.get(transfer_id)
         if stage is not None:
             await stage.close()
+            now = monotonic()
+            if (stage.state == "done" and now >= self.throttled_until
+                    and self.peak_active >= self.concurrency.limit
+                    and all(item.scheduled_size is not None and item.scheduled_size <= _SIMPLE_UPLOAD_LIMIT
+                            for item in self.stages.values())):
+                self.concurrency.observe(now)
             del self.stages[transfer_id]
+            if not self.stages:
+                self.peak_active = 0
 
     async def end(self):
         await asyncio.gather(*(self.close(key) for key in tuple(self.stages)))
         await self.cache.close()
         self.cache = DriveCopyCache()
+        self.concurrency.reset_sample()
+        self.uploads.clear()
