@@ -20,10 +20,10 @@ pagina padre. [PyTerm](https://github.com/74m15/pyscript-python-terminal) · [Wi
 
 ## Preparazione e avvio
 
-Servono Python con `pip`, Git e un browser con supporto JSPI per il profilo
-HTTP statico. Per il primo avvio, la preparazione deve poter raggiungere
-GitHub e jsDelivr. Il browser carica Pyodide 314.0.7 da jsDelivr per
-impostazione predefinita.
+Servono Python con `pip` e un browser con supporto JSPI per il profilo
+HTTP statico. La preparazione predefinita scarica gli asset pubblici da
+GitHub e jsDelivr senza autenticazione. Il browser carica Pyodide 314.0.7
+da jsDelivr per impostazione predefinita.
 
 Dalla radice del repository:
 
@@ -37,11 +37,9 @@ usata dal browser, soprattutto se configuri OAuth o vuoi ritrovare le
 preferenze e i dati IndexedDB. Cambiare porta oppure passare da
 `127.0.0.1` a `localhost` cambia l'origine.
 
-[prepare.py](prepare.py) scarica una revisione fissata di PyTerm e applica
-l'adattamento per il desktop alla copia generata in `dist/desktop/pyterm/`.
-Prepara anche Mandelbrot Explorer in `dist/desktop/mandelbrot/` da una
-revisione fissata. Usa `--mandelbrot-checkout /percorso/mandelbrot-set-explorer`
-per riusare un checkout pulito di quella revisione.
+[prepare.py](prepare.py) verifica l'archivio pubblico della revisione
+fissata di PyTerm e applica l'adattamento per il desktop alla copia
+generata in `dist/desktop/pyterm/`.
 Scarica inoltre WinBox, Tailwind, Lucide e zip.js in `dist/desktop/vendor/`,
 verificando i checksum dichiarati nello script. Puoi riusare un checkout
 locale pulito alla stessa revisione con
@@ -134,6 +132,18 @@ del desktop. Dopo `os.chdir()` i percorsi relativi usano la directory
 scelta. Per vedere dove ti trovi usa `os.getcwd()`.
 
 ## Mandelbrot Explorer
+
+Mandelbrot Explorer proviene da un repository privato. Per includerlo,
+indica un checkout locale pulito al commit
+`f8a6e041742f47bcfcf70b9e120ae028a70f6aef`.
+
+```sh
+python -m examples.desktop.prepare --mandelbrot-checkout /percorso/mandelbrot-set-explorer
+```
+
+Il desktop mostra la voce di menu quando gli asset sono disponibili in
+`dist/desktop/mandelbrot/`. La preparazione predefinita riusa gli asset
+già presenti in quella cartella.
 
 Apri **PacOS → Mandelbrot Explorer** per esplorare il frattale con zoom,
 cronologia, palette e rendering CPU o WebGL. Se la finestra è già aperta,

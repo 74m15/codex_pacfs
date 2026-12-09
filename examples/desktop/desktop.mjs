@@ -7,16 +7,20 @@ import {speedDashboard} from "./speed-dashboard.mjs";
 import {moveDashboard} from "./fsmove-ui.mjs";
 
 const params = new URLSearchParams(location.search);
+const manifestURL = new URL("../../dist/desktop/build.json", location.href);
 let wheelURL;
+
+async function readDesktopBuild() {
+  const response = await fetch(manifestURL, {cache: "no-cache"});
+  if (!response.ok) throw new Error("HTTP " + response.status);
+  return response.json();
+}
 
 async function resolveWheelURL() {
   const requested = params.get("wheel");
   if (requested) return new URL(requested, location.href).href;
-  const manifestURL = new URL("../../dist/desktop/build.json", location.href);
   try {
-    const response = await fetch(manifestURL, {cache: "no-cache"});
-    if (!response.ok) throw new Error("HTTP " + response.status);
-    const build = await response.json();
+    const build = await readDesktopBuild();
     if (typeof build.wheel !== "string" || !build.wheel.endsWith(".whl")) {
       throw new Error("Missing wheel path");
     }
@@ -581,6 +585,16 @@ function openMandelbrot() {
   focus();
 }
 
+async function loadMandelbrotLauncher() {
+  const build = await readDesktopBuild();
+  if (build.mandelbrot) {
+    const launcher = document.querySelector("#open-mandelbrot");
+    launcher.querySelector("img").src = new URL("../../dist/desktop/mandelbrot/icon.svg", import.meta.url).href;
+    taskbar.bindLauncher(launcher, openMandelbrot);
+    launcher.hidden = false;
+  }
+}
+
 function explorer(fileExplorer) {
   if (explorerLauncher.disabled) return;
   if (explorerWindow) {
@@ -799,6 +813,6 @@ if (typeof WinBox !== "function") {
   });
   taskbar.bindLauncher(speedLauncher, speed);
   taskbar.bindLauncher(moveLauncher, openMove);
-  taskbar.bindLauncher(document.querySelector("#open-mandelbrot"), openMandelbrot);
+  void loadMandelbrotLauncher().catch(() => {});
   void startService().catch(() => {});
 }

@@ -1,6 +1,7 @@
 """Build the pacfs wheel and prepare the desktop applications and assets."""
 import argparse
 from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
 import re
@@ -14,9 +15,9 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parent.parent
-TERMINAL_URL = "https://github.com/74m15/pyscript-python-terminal.git"
 TERMINAL_REF = "f6f6949e7665f4198a5aa9d9e8107b506afbd11e"
-MANDELBROT_URL = "https://github.com/74m15/mandelbrot-set-explorer.git"
+TERMINAL_ARCHIVE_URL = "https://codeload.github.com/74m15/pyscript-python-terminal/zip/" + TERMINAL_REF
+TERMINAL_ARCHIVE_SHA256 = "aabf72bec1c80fc7a7d244227ad239dd0c4120bdf2b6d91ae6662078b6a8883b"
 MANDELBROT_REF = "f8a6e041742f47bcfcf70b9e120ae028a70f6aef"
 CDN = "https://cdn.jsdelivr.net/npm/"
 ASSETS = (
@@ -147,13 +148,7 @@ def git(directory, *args):
     return subprocess.check_output(["git", "-C", str(directory), *args], text=True).strip()
 
 
-def stage_app(staging, name, url, revision, checkout):
-    if checkout is None:
-        checkout = staging / (name + "-upstream")
-        checkout.mkdir()
-        git(checkout, "init", "--quiet")
-        git(checkout, "fetch", "--quiet", "--depth=1", url, revision)
-        git(checkout, "checkout", "--quiet", "--detach", "FETCH_HEAD")
+def stage_checkout(staging, name, revision, checkout):
     if git(checkout, "rev-parse", "HEAD") != revision or git(checkout, "status", "--porcelain"):
         raise ValueError(f"Provide a clean {name} checkout at commit {revision}")
     target = staging / name
@@ -162,6 +157,18 @@ def stage_app(staging, name, url, revision, checkout):
         item.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(checkout / relative, item)
     return target
+
+
+def stage_terminal(staging, checkout):
+    if checkout is not None:
+        return stage_checkout(staging, "pyterm", TERMINAL_REF, checkout)
+    with urlopen(TERMINAL_ARCHIVE_URL, timeout=30) as response:
+        data = response.read()
+    if sha256(data).hexdigest() != TERMINAL_ARCHIVE_SHA256:
+        raise ValueError("Checksum mismatch for the PyTerm archive")
+    with ZipFile(BytesIO(data)) as archive:
+        archive.extractall(staging)
+    return staging / ("pyscript-python-terminal-" + TERMINAL_REF)
 
 
 def adapt_mandelbrot(directory):
@@ -192,7 +199,7 @@ def adapt_mandelbrot(directory):
 
 def build_wheel(staging):
     subprocess.run(
-        [sys.executable, "-m", "pip", "wheel", "--no-deps", ".", "-w", str(staging)],
+        [sys.executable, "-m", "pip", "--no-input", "wheel", "--no-deps", ".", "-w", str(staging)],
         cwd=PROJECT, check=True,
     )
     wheel, = staging.glob("pacfs-*.whl")
@@ -217,10 +224,12 @@ def publish_file(path, data):
 def prepare(output, checkout=None, mandelbrot_checkout=None):
     with TemporaryDirectory(prefix="pacfs-desktop-") as temp:
         staging = Path(temp)
-        terminal = stage_app(staging, "pyterm", TERMINAL_URL, TERMINAL_REF, checkout)
-        mandelbrot = stage_app(staging, "mandelbrot", MANDELBROT_URL, MANDELBROT_REF, mandelbrot_checkout)
+        terminal = stage_terminal(staging, checkout)
         adapt_terminal(terminal)
-        adapt_mandelbrot(mandelbrot)
+        mandelbrot = None
+        if mandelbrot_checkout is not None:
+            mandelbrot = stage_checkout(staging, "mandelbrot", MANDELBROT_REF, mandelbrot_checkout)
+            adapt_mandelbrot(mandelbrot)
 
         vendor = staging / "vendor"
         vendor.mkdir()
@@ -239,23 +248,28 @@ def prepare(output, checkout=None, mandelbrot_checkout=None):
             archive.writestr("__pyterm__.py",
                              "from vfs_speed import async_main\n\nraise SystemExit(await async_main())\n")
         shutil.copytree(terminal, output / "pyterm", dirs_exist_ok=True)
-        shutil.copytree(mandelbrot, output / "mandelbrot", dirs_exist_ok=True)
+        if mandelbrot is not None:
+            shutil.copytree(mandelbrot, output / "mandelbrot", dirs_exist_ok=True)
         shutil.copytree(vendor, output / "vendor", dirs_exist_ok=True)
         publish_file(output.parent / wheel.name, wheel.read_bytes())
         publish_file(output / benchmark.name, benchmark.read_bytes())
-        publish_file(output / "build.json", (json.dumps({"wheel": "../" + wheel.name}) + "\n").encode())
+        build = {"wheel": "../" + wheel.name, "mandelbrot": (output / "mandelbrot" / "index.html").is_file()}
+        publish_file(output / "build.json", (json.dumps(build) + "\n").encode())
         return wheel.name
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--terminal-checkout", type=Path, help="Reuse a clean checkout of the pinned PyTerm revision")
-    parser.add_argument("--mandelbrot-checkout", type=Path, help="Reuse a clean checkout of the pinned Mandelbrot revision")
+    parser.add_argument("--mandelbrot-checkout", type=Path, help="Include Mandelbrot Explorer from a clean local checkout")
     args = parser.parse_args()
     output = PROJECT / "dist" / "desktop"
     wheel = prepare(output, args.terminal_checkout, args.mandelbrot_checkout)
     print(f"PyTerm {TERMINAL_REF[:7]} ready in {output.relative_to(PROJECT)}")
-    print(f"Mandelbrot Explorer {MANDELBROT_REF[:7]} ready in {output.relative_to(PROJECT) / 'mandelbrot'}")
+    if (output / "mandelbrot" / "index.html").is_file():
+        print(f"Mandelbrot Explorer ready in {output.relative_to(PROJECT) / 'mandelbrot'}")
+    else:
+        print("Optional app: use --mandelbrot-checkout to include Mandelbrot Explorer")
     print(f"pacfs wheel ready in dist/{wheel}")
     print("VFS Speed for PyTerm ready in dist/desktop/vfs-speed.zip")
 
