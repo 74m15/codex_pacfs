@@ -1,5 +1,6 @@
 import asyncio
 from collections import Counter, OrderedDict
+from contextlib import aclosing
 from contextvars import ContextVar
 from time import monotonic
 from urllib.parse import unquote
@@ -8,6 +9,7 @@ from ..drive import DriveError
 from ..drive._http import DriveResponseError
 from ..drive._navigation import AmbiguousPathError
 from ..paths import entry_options, segments
+from ..streams import CHUNK_SIZE, validate_chunk_size
 
 
 class DriveExportError(OSError):
@@ -199,6 +201,34 @@ class DriveBackend:
         if self.client._is_folder(item):
             raise IsADirectoryError(path)
         return await self._read_item(item, export_mime_type)
+
+    async def iter_read(self, path, *, chunk_size=CHUNK_SIZE, entry_ids=(), export_mime_type=None):
+        validate_chunk_size(chunk_size)
+        item = await self._resolve(segments(path), entry_ids)
+        if self.client._is_folder(item):
+            raise IsADirectoryError(path)
+        read_chunks = getattr(self.client, "_read_chunks", None)
+        if export_mime_type is not None or read_chunks is None:
+            data = await self._read_item(item, export_mime_type)
+            for offset in range(0, len(data), chunk_size):
+                yield data[offset:offset + chunk_size]
+            return
+
+        if self.client.provider == "microsoft" and "@microsoft.graph.downloadUrl" not in item:
+            item = await self.client.get_metadata(item["id"])
+        block = bytearray()
+        async with aclosing(read_chunks(item)) as chunks:
+            async for data in chunks:
+                rest = memoryview(data)
+                while rest:
+                    count = min(chunk_size - len(block), len(rest))
+                    block.extend(rest[:count])
+                    rest = rest[count:]
+                    if len(block) == chunk_size:
+                        yield bytes(block)
+                        block.clear()
+        if block:
+            yield bytes(block)
 
     async def _read_item(self, item, export_mime_type):
         if export_mime_type is None:

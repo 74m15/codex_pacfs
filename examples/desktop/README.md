@@ -247,7 +247,9 @@ lette e trasferisce il contenuto al suo interno, senza codificarlo in Base64
 tra il servizio e FSmove. Per i file binari di grandi dimensioni con
 destinazione OneDrive, lettura e upload procedono in parallelo con
 frammenti da 10 MiB e una coda di un frammento in attesa per file.
-L'ultimo blocco viene inviato dopo il salvataggio
+Con una sorgente leggibile a blocchi e una dimensione nota, questa copia
+può superare 1 GiB. Il limite di 1 GiB predefinito si applica ai percorsi
+che preparano il file intero. L'ultimo blocco viene inviato dopo il salvataggio
 del checkpoint. Le esportazioni Office vengono preparate prima dell'upload.
 
 Il cruscotto distingue i dati in preparazione, quelli confermati dal

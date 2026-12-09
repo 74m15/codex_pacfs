@@ -9,6 +9,7 @@ from urllib.parse import unquote, urlsplit
 from pacfs.drive import GoogleDrive, OneDrive
 from pacfs.drive._http import Response
 from pacfs.drive.onedrive import _CHUNK_SIZE
+from pacfs.rpc import Server
 from pacfs.service import VFSService
 from pacfs.streams import CHUNK_SIZE
 
@@ -32,6 +33,7 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
         self.rate_limited = False
         self.rate_limit_headers = {}
         self.graph_pages = {}
+        self.download_requested = False
         self.service = VFSService()
         google = GoogleDrive(lambda _: "test", max_retries=0, transport=self.google)
         microsoft = OneDrive(lambda _: "test", max_retries=0, transport=self.graph)
@@ -78,6 +80,15 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
             if query in self.graph_pages:
                 return reply(self.graph_pages[query])
             return reply({"value": list(self.saved.values())})
+        if path == "/download":
+            self.assertNotIn("Authorization", headers)
+            self.download_requested = True
+
+            async def download():
+                yield b"abc"
+                yield b"defghij"
+
+            return Response(200, b"", stream=download())
         if path.endswith("/createUploadSession"):
             self.assertEqual(json.loads(body), {"item": {"@microsoft.graph.conflictBehavior": "fail"}})
             return reply({"uploadUrl": "https://transfer.example/session"})
@@ -147,6 +158,46 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
         await self.request("copy_close", transfer_id="id")
         self.assertFalse(self.connection.busy)
         self.assertFalse(self.canceled.is_set())
+
+    async def test_onedrive_streaming_continues_above_the_staging_limit(self):
+        self.connection.server = Server(self.connection.export, "test", max_transfer_bytes=_CHUNK_SIZE)
+        await self.start()
+        receipt = (await self.wait("ready"))["ready"]
+        self.assertEqual(receipt["size"], len(self.payload))
+        self.assertFalse(self.saved)
+        await self.request("copy_commit", transfer_id="id")
+        self.assertEqual((await self.wait("done"))["uploaded"], len(self.payload))
+        self.assertEqual(b"".join(self.fragments), self.payload)
+        await self.request("copy_close", transfer_id="id")
+
+    async def test_whole_file_staging_still_checks_the_configured_limit(self):
+        self.connection.server = Server(self.connection.export, "test", max_transfer_bytes=_CHUNK_SIZE)
+        before = await self.request("copy_stat", path="/google/test.bin")
+        # Replacing an existing destination uses a whole-file staging path.
+        await self.request("copy_start", transfer_id="id", source="/google/test.bin",
+                           target="/onedrive/target/test.bin", before=before)
+        result = await self.request("copy_poll", transfer_id="id")
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["error"], {
+            "kind": "TransferLimitError", "operation": "prepare_transfer",
+            "message": f"Copy exceeds the staging limit of {_CHUNK_SIZE} bytes (source: {len(self.payload)} bytes)",
+        })
+        self.assertFalse(any(path.endswith("/createUploadSession") for path in self.calls))
+        await self.request("copy_close", transfer_id="id")
+
+    async def test_onedrive_recovery_reads_committed_file_in_chunks(self):
+        self.connection.server = Server(self.connection.export, "test", chunk_size=4, max_transfer_bytes=6)
+        self.saved["test.bin"] = {"id": "saved", "name": "test.bin", "size": 10,
+                                  "@microsoft.graph.downloadUrl": "https://transfer.example/download"}
+        transfer = await self.request("open_read", path="/onedrive/target/test.bin")
+        self.assertFalse(self.download_requested)
+        transfer_id = transfer["transfer_id"]
+        for offset, expected in ((0, b"abcd"), (4, b"efgh"), (8, b"ij"), (10, b"")):
+            result = await self.request("read_chunk", transfer_id=transfer_id, offset=offset)
+            self.assertEqual(base64.b64decode(result["data_b64"]), expected)
+            self.assertEqual(result["eof"], not expected)
+        self.assertTrue(self.download_requested)
+        await self.request("close_transfer", transfer_id=transfer_id)
 
     async def test_cancel_staged_upload_while_source_waits(self):
         self.block_after_first = True

@@ -22,7 +22,7 @@ _MAX_PARALLEL = 3
 
 def copy_diagnostic(error):
     kind = type(error).__name__
-    if isinstance(error, (DriveExportError, DriveResponseError)):
+    if isinstance(error, (DriveExportError, DriveResponseError, TransferLimitError)):
         message = str(error)
     elif isinstance(error, DriveError):
         message = f"HTTP {error.status}" + (f" ({error.reason})" if error.reason else "")
@@ -132,12 +132,16 @@ class _Copy:
         if export._copy_source(self.source, self.entry_ids) != (backend, real, options):
             raise ConflictError("Source mount changed during copy")
 
-    async def _read_checked(self):
+    @staticmethod
+    def _check_staging_size(size, limit):
+        if limit is not None and size is not None and size > limit:
+            raise TransferLimitError(f"Copy exceeds the staging limit of {limit} bytes (source: {size} bytes)")
+
+    async def _read_checked(self, staging_limit):
         async with aclosing(self._read()) as chunks:
             async for data in chunks:
                 self.size += len(data)
-                if self.size > self.copies.max_bytes:
-                    raise TransferLimitError("File exceeds the maximum transfer size")
+                self._check_staging_size(self.size, staging_limit)
                 if self.mime is None and self.before.get("size") is not None and self.size > self.before["size"]:
                     raise ConflictError("Source length changed during copy")
                 self.fingerprint.update(data)
@@ -204,16 +208,21 @@ class _Copy:
         self.destination = self.copies.backend._copy_target(self.target)
         backend, real = self.destination
         expected = self.before.get("size")
-        if expected is not None and expected > self.copies.max_bytes:
-            raise TransferLimitError("File exceeds the maximum transfer size")
         if isinstance(backend, DriveBackend) and isinstance(backend.client, OneDrive) and self.create_only:
             self.parent, name = await backend._parent(real)
             self.upload_client = backend.client
             self.upload_path = self.upload_client._item(self.parent) + ":/" + quote(name, safe="") + ":"
 
         self.operation = "prepare_transfer"
-        async with aclosing(self._read_checked()) as chunks:
-            if self.upload_client and self.mime is None and expected is not None and expected > _SIMPLE_UPLOAD_LIMIT:
+        streaming = (self.upload_client is not None and self.mime is None
+                     and expected is not None and expected > _SIMPLE_UPLOAD_LIMIT)
+        source, _, _ = self.copies.backend._copy_source(self.source, self.entry_ids)
+        # A bounded pipeline needs no whole-file staging when the source streams too.
+        staging_limit = None if streaming and hasattr(source, "iter_read") else self.copies.max_bytes
+        if self.mime is None:
+            self._check_staging_size(expected, staging_limit)
+        async with aclosing(self._read_checked(staging_limit)) as chunks:
+            if streaming:
                 await self._stream_upload(chunks, expected)
             else:
                 self.file = TemporaryFile()
