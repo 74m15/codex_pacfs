@@ -56,67 +56,100 @@
 
   <template id="fsmove-template">
     <section class="fsmove" aria-label="FSmove" tabindex="-1">
-      <form class="fsmove-paths" hidden>
-        <label>Sorgente
-          <input name="source" placeholder="/work/cartella" required>
-        </label>
-        <button type="button" data-pick="source">Seleziona sorgente</button>
-        <label>Destinazione
-          <input name="destination" placeholder="/documenti/cartella" required>
-        </label>
-        <button type="button" data-pick="destination">Seleziona destinazione</button>
-        <label class="fsmove-convert">
-          <input type="checkbox" name="convertGoogleApps" checked> Converti Google Apps
-        </label>
-        <label class="fsmove-convert">
-          <input type="checkbox" name="batchContents"> Upload in batch su OneDrive (sperimentale)
-        </label>
-      </form>
-      <section class="fsmove-resume" aria-label="Copia salvata" hidden>
-        <p data-move-paths></p>
-        <div class="inline">
-          <button type="button" class="primary" data-move-resume>Continua copia</button>
-          <button type="button" data-move-discard>Interrompi copia</button>
+      <div class="fsmove-content">
+        <form class="fsmove-paths" hidden>
+          <label>Sorgente
+            <input name="source" placeholder="/work/cartella" required>
+          </label>
+          <button type="button" data-pick="source">Seleziona sorgente</button>
+          <label>Destinazione
+            <input name="destination" placeholder="/documenti/cartella" required>
+          </label>
+          <button type="button" data-pick="destination">Seleziona destinazione</button>
+          <label class="fsmove-convert">
+            <input type="checkbox" name="convertGoogleApps" checked> Converti Google Apps
+          </label>
+          <label class="fsmove-convert">
+            <input type="checkbox" name="batchContents"> Upload in batch su OneDrive (sperimentale)
+          </label>
+        </form>
+        <section class="fsmove-resume" aria-label="Copia salvata" hidden>
+          <p data-move-paths></p>
+          <div class="inline">
+            <button type="button" class="primary" data-move-resume>Continua copia</button>
+            <button type="button" data-move-discard>Interrompi copia</button>
+          </div>
+        </section>
+        <div class="fsmove-status">
+          <div class="speed-heading">
+            <p data-move-message role="status"></p>
+            <output aria-live="off" data-move-percent aria-label="Avanzamento totale" hidden></output>
+          </div>
+          <strong data-move-warning hidden>NON CHIUDERE L'APPLICAZIONE IN QUESTA FASE</strong>
         </div>
-      </section>
-      <div class="fsmove-dashboard" hidden>
-        <div class="speed-heading">
+        <div class="fsmove-dashboard" hidden>
           <p data-move-current></p>
-          <output data-move-percent></output>
+          <progress aria-label="Avanzamento della copia" max="1"></progress>
+          <div class="fsmove-metrics">
+            <section class="fsmove-metric">
+              <h2>Cartelle <output aria-live="off" data-move-dir-percent aria-label="Avanzamento cartelle">—</output></h2>
+              <dl>
+                <div><dt data-move-dir-label>Copiate</dt><dd data-move-dirs></dd></div>
+                <div><dt>Da copiare</dt><dd data-move-dirs-remaining></dd></div>
+                <div><dt>Saltate</dt><dd data-move-dirs-skipped></dd></div>
+              </dl>
+            </section>
+            <section class="fsmove-metric">
+              <h2>File <output aria-live="off" data-move-file-percent aria-label="Avanzamento file">—</output></h2>
+              <dl>
+                <div><dt data-move-file-label>Copiati</dt><dd data-move-files></dd></div>
+                <div><dt>Da copiare</dt><dd data-move-files-remaining></dd></div>
+                <div><dt>Saltati</dt><dd data-move-files-skipped></dd></div>
+                <div><dt>Media</dt><dd data-move-file-rate></dd></div>
+              </dl>
+            </section>
+            <section class="fsmove-metric">
+              <h2>Dati <output aria-live="off" data-move-byte-percent aria-label="Avanzamento dei dati di dimensione nota">—</output></h2>
+              <dl>
+                <div><dt data-move-byte-label>Copiati</dt><dd data-move-bytes></dd></div>
+                <div><dt>Da scrivere</dt><dd data-move-bytes-remaining></dd></div>
+                <div><dt>Confermati in corso</dt><dd data-move-uploaded></dd></div>
+                <div><dt>Pronti da scrivere</dt><dd data-move-prepared></dd></div>
+                <div><dt>Attesa checkpoint</dt><dd data-move-waiting></dd></div>
+                <div><dt>Dimensione ignota</dt><dd data-move-unknown></dd></div>
+                <div><dt>Media OneDrive</dt><dd data-move-onedrive-rate></dd></div>
+              </dl>
+            </section>
+          </div>
         </div>
-        <progress aria-label="Avanzamento della copia" max="1"></progress>
-        <dl class="fsmove-counts">
-          <div><dt>Cartelle</dt><dd data-move-dirs></dd></div>
-          <div><dt>File</dt><dd data-move-files></dd></div>
-          <div><dt>Dati</dt><dd data-move-bytes></dd></div>
+        <dl class="fsmove-times" aria-label="Tempi della copia" hidden>
+          <div><dt>Tempo di preparazione</dt><dd data-move-scan-time></dd></div>
+          <div><dt>Tempo di copia</dt><dd data-move-copy-time></dd></div>
+          <div><dt>Tempo totale</dt><dd data-move-total-time></dd></div>
         </dl>
-        <p data-move-skipped hidden></p>
+        <p class="fsmove-timing-note" data-move-timing-note hidden></p>
       </div>
-      <dl class="fsmove-counts fsmove-times" aria-label="Tempi della copia" hidden>
-        <div><dt>Tempo di preparazione</dt><dd data-move-scan-time></dd></div>
-        <div><dt>Tempo di copia</dt><dd data-move-copy-time></dd></div>
-        <div><dt>Tempo totale</dt><dd data-move-total-time></dd></div>
-      </dl>
-      <p class="fsmove-timing-note" data-move-timing-note hidden></p>
-      <div class="fsmove-conflict" aria-label="Conflitto a destinazione" hidden>
-        <p></p>
-        <div class="inline">
-          <button type="button" value="skip">Salta</button>
-          <button type="button" value="pause" hidden>Sospendi copia</button>
-          <button type="button" value="rename">Rinomina copia</button>
-          <button type="button" value="overwrite">Sovrascrivi</button>
+      <footer class="fsmove-actions" hidden>
+        <div class="fsmove-controls inline" hidden>
+          <button type="button" class="primary" data-move-start>Start</button>
+          <button type="button" data-move-pause>Pausa</button>
+          <button type="button" data-move-stop>Stop</button>
         </div>
-      </div>
-      <p class="fsmove-status" role="status" aria-live="polite">
-        <span data-move-message></span>
-        <strong data-move-warning hidden>NON CHIUDERE L'APPLICAZIONE IN QUESTA FASE</strong>
-      </p>
-      <div class="fsmove-controls inline" hidden>
-        <button type="button" class="primary" data-move-start>Start</button>
-        <button type="button" data-move-pause>Pausa</button>
-        <button type="button" data-move-stop>Stop</button>
-      </div>
-      <button type="button" data-move-log hidden>Scarica log della copia</button>
+        <button type="button" data-move-log hidden>Scarica log della copia</button>
+      </footer>
+      <dialog class="fsmove-conflict" aria-labelledby="fsmove-conflict-title">
+        <h2 id="fsmove-conflict-title" data-move-dialog-title></h2>
+        <p data-move-dialog-message></p>
+        <p class="fsmove-problem-path" data-move-dialog-source hidden></p>
+        <p class="fsmove-problem-path" data-move-dialog-target hidden></p>
+        <form class="inline dialog-actions" method="dialog">
+          <button value="skip">Salta file</button>
+          <button value="rename" class="primary">Rinomina copia</button>
+          <button value="overwrite">Sovrascrivi</button>
+          <button value="pause" class="primary">Metti in pausa</button>
+          <button value="dismiss" class="primary">Chiudi</button>
+        </form>
+      </dialog>
       <dialog class="fsmove-picker" aria-label="Selezione cartella VFS">
         <h2></h2>
         <nav class="fsmove-tree" aria-label="Albero delle cartelle VFS"></nav>

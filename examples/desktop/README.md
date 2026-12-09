@@ -336,12 +336,18 @@ richiesto e il motivo disponibile. Usa **Scarica log della copia** per
 ottenere il JSON del lavoro corrente. FSmove conserva un log separato
 per ogni copia conclusa o interrotta sotto `/documenti/FSmove`.
 
-Se un errore impedisce di copiare un file, FSmove mostra i percorsi
-e l'operazione fallita. **Salta file** registra il problema in
-`copyErrors` nel log della copia e prosegue con gli altri elementi.
-**Sospendi copia** conserva il file tra quelli da elaborare, così
-puoi riprovare al riavvio. I problemi di inventario o di salvataggio
-del checkpoint sospendono la copia.
+Il cruscotto mostra una riga per ciascun contatore e una percentuale
+accanto a **Cartelle**, **File** e **Dati**. I primi due valori indicano
+gli elementi elaborati sul totale. La percentuale dei dati usa i byte
+confermati sul volume noto da trasferire, con i file di dimensione ignota
+indicati a parte.
+
+Se un errore impedisce di copiare un file, un popup mostra l'operazione
+fallita e i percorsi completi. **Salta file** registra il problema in
+`copyErrors` nel log e prosegue con gli altri elementi. **Metti in pausa**
+salva il checkpoint e conserva il file tra quelli da elaborare. Puoi usare
+**Riprendi** dalla stessa finestra o riaprire FSmove in seguito.
+I problemi di inventario o di salvataggio del checkpoint sospendono la copia.
 
 Quando una cartella esiste già a destinazione, FSmove ne riusa il
 contenuto come destinazione per i suoi figli. Per gli altri conflitti

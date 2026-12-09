@@ -727,7 +727,7 @@ function openMove() {
       }
     },
   });
-  const box = taskbar.open(windowOptions("FSmove", panel, 650, 485), {
+  const box = taskbar.open(windowOptions("FSmove", panel, 650, 540), {
     focus: ui.focus,
     onclose() {
       moveWindow = null;

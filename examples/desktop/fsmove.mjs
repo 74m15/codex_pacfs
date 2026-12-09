@@ -718,7 +718,7 @@ export class FSmove {
       await drain();
       signal.throwIfAborted();
       this.clock.stop();
-      const decision = await resolveConflict({target, overwrite}, signal);
+      const decision = await resolveConflict({target, overwrite, directory}, signal);
       signal.throwIfAborted();
       this.clock.start("copy");
       if (decision === "skip") return {source, skip: true};
@@ -813,15 +813,16 @@ export class FSmove {
       const job = this.job;
       const active = [...running.values()].filter(plan => plan.index >= job.next &&
         !job.completed?.some(([start, end]) => plan.index >= start && plan.index < end));
-      let prepared = 0, uploaded = 0, fraction = 0, waitingCheckpoint = 0;
+      let prepared = 0, uploaded = 0, uploadedKnown = 0, fraction = 0, waitingCheckpoint = 0;
       for (const plan of active) {
         uploaded += plan.uploaded;
+        if (!plan.format && plan.item.size != null) uploadedKnown += plan.uploaded;
         prepared += plan.prepared - plan.uploaded;
         if (plan.checkpoint) waitingCheckpoint++;
         const size = plan.format ? plan.prepared : plan.item.size;
         if (size) fraction += Math.min(plan.uploaded / size, .99);
       }
-      this.report({phase: "copy", job, entries: items.length, current, uploaded, prepared,
+      this.report({phase: "copy", job, entries: items.length, current, uploaded, uploadedKnown, prepared,
         waitingCheckpoint, fraction, oneDriveRate: this.oneDriveRate(), fileRate: this.fileRate()});
     };
 

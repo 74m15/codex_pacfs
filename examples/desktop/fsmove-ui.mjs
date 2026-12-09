@@ -5,6 +5,8 @@ import {moveWorker} from "./fsmove-client.mjs";
 const number = new Intl.NumberFormat("it-IT", {maximumFractionDigits: 1});
 const formatBytes = bytes => number.format(bytes / (bytes >= 1e9 ? 1e9 : 1e6)) +
   (bytes >= 1e9 ? " GB" : " MB");
+const formatPercent = (amount, total) => number.format(total === 0 ? 100 :
+  Math.min(100, Math.max(0, 100 * amount / total))) + "%";
 const operations = {
   source_metadata: "Lettura dei metadati della sorgente",
   destination_metadata: "Controllo della destinazione",
@@ -165,24 +167,28 @@ function picker(panel, getPeer) {
 
 export function moveDashboard(panel, {connect, onActivity, getMounts}) {
   const select = selector => panel.querySelector(selector);
-  const control = key => select("[data-move-" + key + "]");
+  const fields = new Map();
+  function control(key) {
+    if (!fields.has(key)) fields.set(key, select("[data-move-" + key + "]"));
+    return fields.get(key);
+  }
   const setup = select(".fsmove-paths");
   const prompt = select(".fsmove-resume");
   const dashboard = select(".fsmove-dashboard");
   const times = select(".fsmove-times");
-  const conflict = select(".fsmove-conflict");
-  const status = select(".fsmove-status");
+  const dialog = select(".fsmove-conflict");
+  const dialogButtons = [...dialog.querySelectorAll("button")];
+  const actions = select(".fsmove-actions");
   const controls = select(".fsmove-controls");
   const source = setup.elements.source;
   const destination = setup.elements.destination;
   const pick = picker(panel, () => peer);
-  let worker, peer, job, active, joining, lastCopy;
+  let worker, peer, job, active, joining, lastCopy, dialogRequest;
   let closed = false, clearing = false, startupPrompt = false, pausing = false, failed = false, hasLog = false;
   let leave;
   const lifetime = new Promise(resolve => { leave = resolve; });
 
-  function message(text, error = false, preparing = false) {
-    status.dataset.error = String(error);
+  function message(text, preparing = false) {
     control("message").textContent = text;
     control("warning").hidden = !preparing;
   }
@@ -213,18 +219,28 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
     prompt.hidden = !ready || !startupPrompt;
     controls.hidden = !ready || startupPrompt;
     control("start").textContent = job ? "Riprendi" : "Start";
+    control("start").hidden = Boolean(active);
     control("start").disabled = !ready || clearing || Boolean(active) ||
       (!job && !(source.value.trim() && destination.value.trim()));
     control("pause").disabled = !active || pausing;
     control("stop").disabled = clearing || (!active && !job);
     control("resume").disabled = clearing;
     control("discard").disabled = clearing;
-    control("log").hidden = !hasLog;
-    control("log").disabled = !ready;
+    control("log").hidden = !hasLog && !active;
+    control("log").disabled = !ready || !hasLog;
+    actions.hidden = controls.hidden && control("log").hidden;
   }
 
-  function report({phase, job, entries, current, counts, uploaded = 0, prepared = 0, waitingCheckpoint = 0,
-    fraction = 0, oneDriveRate = 0, fileRate = 0}) {
+  function renderMetrics(values) {
+    for (const [key, value] of Object.entries(values)) {
+      const field = control(key);
+      const text = typeof value === "number" ? number.format(value) : value;
+      if (field.textContent !== text) field.textContent = text;
+    }
+  }
+
+  function report({phase, job, entries, current, counts, uploaded = 0, uploadedKnown = 0, prepared = 0,
+    waitingCheckpoint = 0, fraction = 0, oneDriveRate = 0, fileRate = 0}) {
     if (closed) return;
     if (job && !hasLog) {
       hasLog = true;
@@ -239,75 +255,103 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
     if (phase === "scan") {
       lastCopy = null;
       progress.removeAttribute("value");
-      control("percent").textContent = "";
+      control("percent").hidden = true;
       const {dirs = 0, files = 0, bytes: knownBytes = 0, unknown = 0} = counts ?? {};
-      control("dirs").textContent = dirs + " lette";
-      control("files").textContent = files + " letti";
-      control("bytes").textContent = formatBytes(knownBytes) + " rilevati" +
-        (unknown ? " + " + unknown + " senza dimensione" : "");
-      control("skipped").hidden = true;
+      renderMetrics({
+        "dir-label": "Lette", "file-label": "Letti", "byte-label": "Rilevati",
+        "dir-percent": "—", "file-percent": "—", "byte-percent": "—",
+        dirs, "dirs-remaining": "—", "dirs-skipped": "—",
+        files, "files-remaining": "—", "files-skipped": "—", "file-rate": "—",
+        bytes: formatBytes(knownBytes), "bytes-remaining": "—",
+        uploaded: "—", prepared: "—", waiting: "—", unknown: number.format(unknown) + " file",
+        "onedrive-rate": "—",
+      });
     } else if (phase === "copy") {
       if (!control("warning").hidden) message("Copia in corso…");
       lastCopy = {phase, entries, oneDriveRate, fileRate};
       const {done, total, skipped} = job;
-      const processed = done.dirs + done.files + skipped.dirs + skipped.files;
-      const ratio = entries === 0 ? 1 : (processed + fraction) / entries;
-      progress.value = ratio;
-      control("percent").textContent = number.format(ratio * 100) + "%";
-      control("dirs").textContent = done.dirs + " copiate · " + (total.dirs - done.dirs - skipped.dirs) + " da copiare";
-      control("files").textContent = done.files + " copiati · " +
-        (total.files - done.files - skipped.files) + " da copiare" +
-        (fileRate ? " · " + number.format(fileRate) + " file/s medi" : "");
-      const remaining = Math.max(0, total.bytes - done.bytes - skipped.bytes - uploaded);
+      const dirsProcessed = done.dirs + skipped.dirs;
+      const filesProcessed = done.files + skipped.files;
+      const processed = dirsProcessed + filesProcessed + fraction;
+      const knownBytes = total.bytes - skipped.bytes;
+      const confirmedBytes = done.bytes + uploadedKnown;
       const unknown = total.unknown - skipped.unknown;
-      const details = [];
-      if (uploaded) details.push(formatBytes(uploaded) + " confermati nei trasferimenti in corso");
-      if (prepared) details.push(formatBytes(prepared) + " preparati per la scrittura");
-      if (waitingCheckpoint) details.push("Salvataggio checkpoint per " + waitingCheckpoint + " file");
-      if (oneDriveRate) details.push(number.format(oneDriveRate / 1024 ** 2) + " MiB/s medi su OneDrive");
-      control("bytes").textContent = formatBytes(done.bytes) + " copiati · " +
-        formatBytes(remaining) + " da scrivere" + (unknown > 0 ? " + file di dimensione ignota" : "") +
-        (details.length ? " · " + details.join(" · ") : "");
-      control("skipped").textContent = "Saltati: " + skipped.dirs + " cartelle, " + skipped.files + " file.";
-      control("skipped").hidden = !(skipped.dirs || skipped.files);
+      progress.value = entries === 0 ? 1 : Math.min(1, processed / entries);
+      control("percent").hidden = false;
+      renderMetrics({
+        "dir-label": "Copiate", "file-label": "Copiati", "byte-label": "Copiati",
+        percent: formatPercent(processed, entries),
+        "dir-percent": formatPercent(dirsProcessed, total.dirs),
+        "file-percent": formatPercent(filesProcessed, total.files),
+        "byte-percent": knownBytes === 0 && unknown > 0 ? "—" : formatPercent(confirmedBytes, knownBytes),
+        dirs: done.dirs, "dirs-remaining": total.dirs - dirsProcessed, "dirs-skipped": skipped.dirs,
+        files: done.files, "files-remaining": total.files - filesProcessed, "files-skipped": skipped.files,
+        "file-rate": number.format(fileRate) + " file/s",
+        bytes: formatBytes(done.bytes), "bytes-remaining": formatBytes(Math.max(0, knownBytes - confirmedBytes)),
+        uploaded: formatBytes(uploaded), prepared: formatBytes(prepared),
+        waiting: number.format(waitingCheckpoint) + " file", unknown: number.format(unknown) + " file",
+        "onedrive-rate": oneDriveRate ? number.format(oneDriveRate / 1024 ** 2) + " MiB/s" : "—",
+      });
     }
   }
 
-  function showConflict(pending) {
-    conflict.hidden = !pending;
-    conflict.onclick = null;
-    if (!pending) return;
-    const {id, target, overwrite, problem} = pending;
-    conflict.setAttribute("aria-label", problem ? "Errore durante la copia" : "Conflitto a destinazione");
-    conflict.querySelector("p").textContent = problem
-      ? (operations[problem.operation] ?? "Trasferimento del file") + " · " +
-        problem.source + " → " + problem.target + " · " + problem.message
-      : "Esiste già " + target + ". Scegli come proseguire." +
-        (overwrite ? "" : " Per questo elemento sono disponibili Salta e Rinomina copia.");
-    const skip = conflict.querySelector('[value="skip"]');
-    skip.textContent = problem ? "Salta file" : "Salta";
-    conflict.querySelector('[value="pause"]').hidden = !problem;
-    conflict.querySelector('[value="rename"]').hidden = Boolean(problem);
-    const replace = conflict.querySelector('[value="overwrite"]');
-    replace.hidden = Boolean(problem);
-    replace.disabled = !overwrite;
-    skip.focus();
-    conflict.onclick = ({target: button}) => {
-      if (!button.matches("button:not(:disabled):not([hidden])")) return;
-      worker.send("choose", {conflict: id, choice: button.value});
-      conflict.onclick = null;
-    };
+  function showDialog(request) {
+    if (request && closed) return;
+    dialogRequest = request;
+    if (!request) {
+      if (dialog.open) dialog.close();
+      return;
+    }
+    const {id, problem, target, overwrite, directory, message: error} = request;
+    control("dialog-title").textContent = error ? "Errore di FSmove"
+      : problem ? "Errore durante la copia" : "Conflitto a destinazione";
+    control("dialog-message").textContent = error ?? (problem
+      ? (operations[problem.operation] ?? "Trasferimento del file") + " · " + problem.message
+      : directory ? "Esiste già un elemento con il nome della cartella."
+        : "Esiste già un elemento con il nome del file.");
+    for (const [key, path] of [["source", problem?.source], ["target", problem?.target ?? target]]) {
+      const field = control("dialog-" + key);
+      field.textContent = path ? (key === "source" ? "Sorgente " : "Destinazione ") + path : "";
+      field.hidden = !path;
+    }
+    const choices = !id ? ["dismiss"] : problem ? ["skip", "pause"]
+      : overwrite ? ["skip", "rename", "overwrite"] : ["skip", "rename"];
+    dialog.querySelector('[value="skip"]').textContent = directory ? "Salta cartella" : "Salta file";
+    for (const button of dialogButtons) {
+      button.hidden = !choices.includes(button.value);
+      button.disabled = false;
+    }
+    if (!dialog.open) dialog.showModal();
+    dialog.querySelector(".primary:not([hidden])").focus();
   }
+
+  function choose(button) {
+    if (!button || button.hidden || button.disabled) return;
+    if (button.value === "dismiss") showDialog(null);
+    else {
+      for (const action of dialogButtons) action.disabled = true;
+      worker.send("choose", {conflict: dialogRequest.id, choice: button.value});
+    }
+  }
+
+  dialog.querySelector("form").onsubmit = event => {
+    event.preventDefault();
+    choose(event.submitter);
+  };
+  dialog.oncancel = event => {
+    event.preventDefault();
+    choose(dialog.querySelector('[value="' + (dialogRequest?.id ? "pause" : "dismiss") + '"]'));
+  };
 
   function receive(data) {
     if (closed) return;
     if (data.type === "progress") report(data.progress);
     else if (data.type === "timing") renderTime(data.timing);
-    else if (data.type === "conflict") showConflict(data.conflict);
+    else if (data.type === "conflict") showDialog(data.conflict);
     else if (data.type === "failure") {
       failed = true;
-      showConflict(null);
-      message(data.error + " Riapri FSmove per riprendere dal checkpoint.", true);
+      message("Connessione a FSmove interrotta.");
+      showDialog({message: data.error + " Riapri FSmove per riprendere dal checkpoint."});
       update();
     }
   }
@@ -319,7 +363,7 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
     if (job?.phase === "copy") {
       message("Copia in corso…");
     } else {
-      message("Preparazione della copia…", false, true);
+      message("Preparazione della copia…", true);
       report({phase: "scan", current: source.value});
     }
     active = (async () => {
@@ -341,7 +385,10 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
           errors + skipped + batched + ".");
       } catch (error) {
         if (lastCopy && job?.phase === "copy") report({...lastCopy, job, current: "Copia sospesa"});
-        if (!failed) message(error.message, true);
+        if (!failed) {
+          message("Copia sospesa.");
+          showDialog({message: error.message});
+        }
       }
     })();
     onActivity();
@@ -374,8 +421,12 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
         hasLog = reply.hasLog;
         startupPrompt = false;
         dashboard.hidden = true;
+        control("percent").hidden = true;
         message("Copia interrotta. Puoi configurare una nuova copia.");
-      } catch (error) { message(error.message, true); }
+      } catch (error) {
+        message("Interruzione non completata.");
+        showDialog({message: error.message});
+      }
     })();
     onActivity();
     await joining;
@@ -395,7 +446,7 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
       if (closed) return;
       const file = new Blob([JSON.stringify(log, null, 2)], {type: "application/json"});
       downloadURL(file, "log-fsmove-" + log.id + ".json");
-    } catch (error) { if (!closed) message(error.message, true); }
+    } catch (error) { if (!dialog.open) showDialog({message: error.message}); }
   };
   setup.onsubmit = event => {
     event.preventDefault();
@@ -443,13 +494,21 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
     });
   }
 
-  const connection = register().catch(error => { if (!closed) message(error.message, true); });
+  const connection = register().catch(error => {
+    if (!closed) {
+      message("FSmove non disponibile.");
+      showDialog({message: error.message});
+    }
+  });
   return {
-    focus() { (startupPrompt ? control("resume") : setup.hidden ? panel : source).focus(); },
+    focus() {
+      if (!dialog.open) (startupPrompt ? control("resume") : setup.hidden ? panel : source).focus();
+    },
     get running() { return Boolean(active) || clearing; },
     close() {
       closed = true;
       worker?.send("pause");
+      showDialog(null);
       pick.close();
       leave();
       return connection;

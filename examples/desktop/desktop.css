@@ -227,25 +227,46 @@ dialog p { overflow-wrap: anywhere; }
 .speed-rates dt { color: var(--muted); font-size: .72rem; overflow-wrap: anywhere; }
 .speed-rates dd { color: #eff8ff; margin: .18rem 0 0; font-size: 1.1rem; font-weight: 650; font-variant-numeric: tabular-nums; }
 
-.fsmove { height: 100%; padding: clamp(12px, 2.7vw, 22px); overflow: auto; }
+.fsmove { height: 100%; display: grid; grid-template-rows: minmax(0, 1fr) auto; container-type: inline-size; anchor-name: --fsmove; }
+.fsmove-content { padding: clamp(12px, 2.7vw, 22px); overflow: auto; scrollbar-gutter: stable; }
+.fsmove-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .55rem; padding: .65rem 1rem; border-top: 1px solid var(--line); }
 .fsmove-paths { display: grid; grid-template-columns: minmax(0, 1fr) max-content; gap: .75rem; align-items: end; }
 .fsmove-paths label, .fsmove-new-folder label { display: grid; gap: .3rem; color: var(--muted); }
 .fsmove-paths .fsmove-convert { grid-column: 1 / -1; display: flex; align-items: center; gap: .5rem; }
-.fsmove [data-move-log] { margin-top: .65rem; }
+.fsmove [data-move-log] { margin-inline-start: auto; }
 .fsmove :is(button, input) { min-width: 0; padding: .38rem .55rem; border: 1px solid var(--line); border-radius: 6px; background: #233144; color: inherit; }
 .fsmove input { background: #111b27; }
 .fsmove button:hover:not(:disabled) { border-color: var(--accent); }
 .fsmove button.primary { background: #245853; border-color: #68a196; }
-.fsmove-dashboard, .fsmove-conflict, .fsmove-resume { margin-top: .75rem; padding: .7rem; border: 1px solid var(--line); border-radius: 8px; background: #172433; }
-.fsmove-dashboard .speed-heading p { min-width: 0; margin: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.fsmove-resume { margin-bottom: .75rem; padding: .7rem; border: 1px solid var(--line); border-radius: 8px; background: #172433; }
+.fsmove-status p { margin: 0; font-weight: 650; }
+.fsmove-status strong { color: #efc682; }
+.fsmove-dashboard [data-move-current] { margin: .35rem 0 0; min-height: 1.45em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); font-size: .82rem; }
 .fsmove-dashboard progress { display: block; width: 100%; height: .6rem; margin-top: .45rem; accent-color: var(--accent); }
-.fsmove-counts { margin: .65rem 0 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: .45rem; }
-.fsmove-counts dt, .fsmove-status, .fsmove-picker-status { color: var(--muted); font-size: .82rem; }
-.fsmove-counts dd { margin: .1rem 0 0; font-variant-numeric: tabular-nums; }
-.fsmove-times { border-top: 1px solid var(--line); padding-top: .65rem; }
+.fsmove-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(0, 1.5fr); gap: .55rem; margin-top: .85rem; }
+.fsmove-metric { min-width: 0; padding: .6rem; border: 1px solid var(--line); border-radius: 8px; background: #172433; }
+.fsmove-metric h2 { display: flex; align-items: baseline; gap: .45rem; margin: 0; font-size: .95rem; }
+.fsmove-metric output { color: var(--accent); font-size: .82rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.fsmove-metric dl { margin: .4rem 0 0; }
+.fsmove-metric dl > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .3rem; min-height: 1.65rem; font-size: .8rem; }
+.fsmove-metric dl > div + div { border-top: 1px solid var(--line); }
+.fsmove-metric dt, .fsmove-times dt, .fsmove-picker-status { color: var(--muted); }
+.fsmove-metric dt, .fsmove-metric dd { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.fsmove-metric dd { margin: 0; font-weight: 650; font-variant-numeric: tabular-nums; }
+.fsmove-times { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .55rem; margin: .85rem 0 0; border-top: 1px solid var(--line); padding-top: .65rem; }
+.fsmove-times dt, .fsmove-picker-status { font-size: .82rem; }
+.fsmove-times dd { margin: .1rem 0 0; font-variant-numeric: tabular-nums; }
 .fsmove-timing-note { color: #efc682; font-size: .82rem; margin: .4rem 0 0; }
-.fsmove-resume p, .fsmove-conflict p, .fsmove-status { overflow-wrap: anywhere; }
-.fsmove-conflict p, .fsmove-resume p { margin: 0 0 .45rem; }
+.fsmove-resume p, .fsmove-status { overflow-wrap: anywhere; }
+.fsmove-resume p { margin: 0 0 .45rem; }
+.fsmove-conflict { max-height: 80dvh; overflow: auto; }
+.fsmove-conflict::backdrop { backdrop-filter: none; }
+.fsmove-conflict p { margin: .55rem 0; }
+.fsmove-problem-path { padding: .45rem .6rem; border: 1px solid var(--line); border-radius: 6px; background: #111b27; font-family: ui-monospace, monospace; font-size: .82rem; }
+.fsmove-conflict .dialog-actions { margin-top: .85rem; }
+@supports (position-area: center) {
+  .fsmove-conflict { position-anchor: --fsmove; position-area: center; inset: auto; }
+}
 .fsmove [data-error="true"] { color: #ffc0b7; }
 .fsmove-tree { min-height: 7rem; max-height: 38dvh; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: .35rem; }
 .fsmove-tree ul { list-style: none; margin: 0; padding-inline-start: .9rem; }
@@ -256,7 +277,10 @@ dialog p { overflow-wrap: anywhere; }
 .fsmove-selected { font-size: .83rem; color: var(--accent); }
 .fsmove-new-folder { display: flex; align-items: end; gap: .5rem; }
 .fsmove-picker-status:empty { display: none; }
-@media (max-width: 400px) {
+@container (max-width: 36rem) {
+  .fsmove-metrics { grid-template-columns: minmax(0, 1fr); }
+}
+@container (max-width: 26rem) {
   .fsmove-paths { grid-template-columns: minmax(0, 1fr); gap: .45rem; }
   .fsmove-paths button { justify-self: start; }
 }
