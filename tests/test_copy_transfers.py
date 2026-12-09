@@ -31,6 +31,7 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
         self.block_after_first = False
         self.rate_limited = False
         self.rate_limit_headers = {}
+        self.graph_pages = {}
         self.service = VFSService()
         google = GoogleDrive(lambda _: "test", max_retries=0, transport=self.google)
         microsoft = OneDrive(lambda _: "test", max_retries=0, transport=self.graph)
@@ -73,6 +74,9 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
         if path.endswith("root-m/children"):
             return reply({"value": [parent]})
         if path.endswith("target/children"):
+            query = urlsplit(url).query
+            if query in self.graph_pages:
+                return reply(self.graph_pages[query])
             return reply({"value": list(self.saved.values())})
         if path.endswith("/createUploadSession"):
             self.assertEqual(json.loads(body), {"item": {"@microsoft.graph.conflictBehavior": "fail"}})
@@ -162,6 +166,39 @@ class CopyTests(unittest.IsolatedAsyncioTestCase):
                            target="/onedrive/target/test.bin", before=before,
                            create_only=True, expected_error="PermissionError")
         self.assertFalse(self.fragments)
+
+    async def test_onedrive_parent_listing_deduplicates_an_item_across_pages(self):
+        prefix = "https://graph.microsoft.com/v1.0/me/drive/items/target/children"
+        item = {"id": "same-item", "name": "test.bin", "size": 6}
+        self.graph_pages = {
+            "": {"value": [item], "@odata.nextLink": prefix + "?page=2"},
+            "page=2": {"value": [item], "@odata.nextLink": prefix + "?page=3"},
+            "page=3": {"value": [item]},
+        }
+        entry = await self.request("copy_stat", path="/onedrive/target/test.bin")
+        self.assertEqual(entry["size"], 6)
+        self.assertEqual(self.calls.count("/v1.0/me/drive/items/target/children"), 3)
+
+    async def test_onedrive_reports_ambiguity_and_malformed_pages_after_http_200(self):
+        prefix = "https://graph.microsoft.com/v1.0/me/drive/items/target/children"
+        self.graph_pages = {
+            "": {"value": [{"id": "id-one", "name": "test.bin"}], "@odata.nextLink": prefix + "?page=2"},
+            "page=2": {"value": [{"id": "id-two", "name": "test.bin"}]},
+        }
+        async def target_error():
+            response = await self.connection.rpc({"id": "stat", "jsonrpc": "2.0", "method": "fs.copy_stat",
+                                                  "params": {"path": "/onedrive/target/test.bin"}})
+            return response["error"]
+
+        error = await target_error()
+        self.assertEqual(error["data"]["kind"], "AmbiguousPathError")
+        self.assertEqual(error["message"], "More than one Drive item has the same name")
+        await self.request("copy_end")
+
+        self.graph_pages["page=2"] = {"value": None}
+        error = await target_error()
+        self.assertEqual(error["data"]["kind"], "DriveResponseError")
+        self.assertIn("HTTP 200", error["message"])
 
     async def test_provider_throttling_reduces_the_next_batch(self):
         self.assertEqual(await self.request("copy_limit"), 3)

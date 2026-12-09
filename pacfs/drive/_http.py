@@ -37,6 +37,10 @@ class DriveError(Exception):
         super().__init__(f"HTTP {status}" + (f" ({detail})" if detail else ""))
 
 
+class DriveResponseError(OSError):
+    """A provider response with an unexpected format and a safe diagnostic."""
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None

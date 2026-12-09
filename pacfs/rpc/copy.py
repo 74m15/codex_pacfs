@@ -10,13 +10,29 @@ from urllib.parse import quote
 from ..backends import ConflictError
 from ..backends.drive import DriveBackend, DriveCopyCache, DriveExportError, drive_copy_cache
 from ..drive import DriveError
-from ..drive._http import observe_throttle
+from ..drive._http import DriveResponseError, observe_throttle
+from ..drive._navigation import AmbiguousPathError
 from ..drive.onedrive import OneDrive, _CHUNK_SIZE, _SIMPLE_UPLOAD_LIMIT
 from ..paths import segments
 from ..streams import CHUNK_SIZE, iter_backend, source_chunks, write_backend
 from .transfers import TransferLimitError
 
 _MAX_PARALLEL = 3
+
+
+def copy_diagnostic(error):
+    kind = type(error).__name__
+    if isinstance(error, (DriveExportError, DriveResponseError)):
+        message = str(error)
+    elif isinstance(error, DriveError):
+        message = f"HTTP {error.status}" + (f" ({error.reason})" if error.reason else "")
+    elif isinstance(error, AmbiguousPathError):
+        message = "More than one Drive item has the same name"
+    elif isinstance(error, ConflictError):
+        message = "The source or destination changed during the copy"
+    else:
+        message = f"Filesystem operation failed ({kind})"
+    return {"kind": kind, "message": message}
 
 
 class _Fingerprint:
@@ -56,6 +72,7 @@ class _Copy:
         self.task = None
         self.changed = asyncio.Event()
         self.state = "preparing"
+        self.operation = "prepare_transfer"
         self.size = 0
         self.uploaded = 0
         self.ready = None
@@ -183,6 +200,7 @@ class _Copy:
             raise
 
     async def prepare(self):
+        self.operation = "destination_metadata"
         self.destination = self.copies.backend._copy_target(self.target)
         backend, real = self.destination
         expected = self.before.get("size")
@@ -193,6 +211,7 @@ class _Copy:
             self.upload_client = backend.client
             self.upload_path = self.upload_client._item(self.parent) + ":/" + quote(name, safe="") + ":"
 
+        self.operation = "prepare_transfer"
         async with aclosing(self._read_checked()) as chunks:
             if self.upload_client and self.mime is None and expected is not None and expected > _SIMPLE_UPLOAD_LIMIT:
                 await self._stream_upload(chunks, expected)
@@ -204,6 +223,7 @@ class _Copy:
         self.state = "ready"
 
     async def commit(self):
+        self.operation = "write"
         if self.destination != self.copies.backend._copy_target(self.target):
             raise ConflictError("Destination mount changed during copy")
         backend, real = self.destination
@@ -309,16 +329,8 @@ class Copies:
             with self.context():
                 try:
                     await operation()
-                except DriveExportError as error:
-                    stage.error = {"kind": "DriveExportError", "message": str(error)}
-                    stage.state = "failed"
-                except DriveError as error:
-                    detail = f"HTTP {error.status}" + (f" ({error.reason})" if error.reason else "")
-                    stage.error = {"kind": "OSError", "message": detail}
-                    stage.state = "failed"
                 except Exception as error:
-                    kind = type(error).__name__
-                    stage.error = {"kind": kind, "message": "Filesystem operation failed"}
+                    stage.error = {**copy_diagnostic(error), "operation": stage.operation}
                     stage.state = "failed"
                 finally:
                     stage.changed.set()

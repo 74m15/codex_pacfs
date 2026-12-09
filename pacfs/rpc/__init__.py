@@ -13,7 +13,7 @@ from ..backends import BACKEND_METHODS, ConflictError
 from ..backends.drive import DriveExportError
 from ..vfs import MountError
 from ..streams import CHUNK_SIZE, iter_backend, validate_chunk_size
-from .copy import Copies
+from .copy import Copies, copy_diagnostic
 from .transfers import Transfers, TransferLimitError
 
 _MUTATIONS = {"write", "mkdir", "remove", "rename"}
@@ -199,13 +199,16 @@ class Server:
                 data, eof = result
                 result = {"data_b64": b64encode(data).decode("ascii"), "eof": eof}
             response["result"] = result
-        except (KeyError, TypeError):
-            response["error"] = {"code": -32602, "message": "Invalid RPC parameters"}
-        except DriveExportError as error:
-            response["error"] = {"code": code, "message": str(error), "data": {"kind": "DriveExportError"}}
         except Exception as error:
             kind = type(error).__name__
-            if kind in _ERRORS:
+            if code == -32000 and method in _COPY:
+                diagnostic = copy_diagnostic(error)
+                response["error"] = {"code": code, "message": diagnostic["message"], "data": {"kind": kind}}
+            elif isinstance(error, (KeyError, TypeError)):
+                response["error"] = {"code": -32602, "message": "Invalid RPC parameters"}
+            elif isinstance(error, DriveExportError):
+                response["error"] = {"code": code, "message": str(error), "data": {"kind": kind}}
+            elif kind in _ERRORS:
                 message = "Filesystem operation failed" if code == -32000 else str(error)
                 response["error"] = {"code": code, "message": message, "data": {"kind": kind}}
             else:

@@ -1,7 +1,7 @@
 from urllib.parse import quote
 
 from ._files import Destination, Source, read_source, write_destination
-from ._http import Client, DriveError
+from ._http import Client, DriveError, DriveResponseError
 from ._navigation import Navigation
 from ._progress import ProgressCallback, notify
 from ._search import filter_items, search_checks
@@ -123,10 +123,33 @@ class OneDrive(Navigation, Client):
 
     async def _list(self, path, on_progress, item_type=None):
         completed = 0
+        seen_pages = set()
+        seen_items = set()
         while path:
-            page = (await self._request("GET", path)).json()
-            items = [item for item in page.get("value", []) if item_type is None or item_type in item]
+            if path in seen_pages:
+                raise DriveResponseError("OneDrive returned a repeated listing page")
+            seen_pages.add(path)
+            response = await self._request("GET", path)
+            try:
+                page = response.json()
+            except ValueError as error:
+                raise DriveResponseError(f"Invalid JSON in OneDrive listing (HTTP {response.status})") from error
+            if (not isinstance(page, dict) or not isinstance(page.get("value"), list)
+                    or any(not isinstance(item, dict) for item in page["value"])):
+                raise DriveResponseError(f"Invalid item list in OneDrive response (HTTP {response.status})")
             path = page.get("@odata.nextLink")
+            if path is not None and not isinstance(path, str):
+                raise DriveResponseError(f"Invalid pagination link in OneDrive listing (HTTP {response.status})")
+            items = []
+            for item in page["value"]:
+                if item_type is not None and item_type not in item:
+                    continue
+                entry_id = item.get("id")
+                if isinstance(entry_id, str) and entry_id:
+                    if entry_id in seen_items:
+                        continue
+                    seen_items.add(entry_id)
+                items.append(item)
             completed += len(items)
             await notify(on_progress, "list", completed, None if path else completed)
             for item in items:

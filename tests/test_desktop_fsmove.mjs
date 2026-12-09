@@ -497,6 +497,74 @@ test("a lost commit reply is reconciled from the persisted fingerprint", async (
   assert.deepEqual(f.commits, [destination + "/file"]);
 });
 
+test("the user can skip individual metadata and write errors and keep copying", async () => {
+  const f = fixture();
+  for (const name of ["bad-listing", "bad-write", "good"]) f.file(source + "/" + name, name);
+  const call = f.peer.call;
+  f.peer.call = (method, params) => {
+    if (method === "stat" && params.path === destination + "/bad-listing") {
+      throw new FsError("DriveResponseError", "Invalid item list (HTTP 200)");
+    }
+    if (method === "finish_write" && f.staged.get(params.transfer_id).path === destination + "/bad-write") {
+      throw new FsError("OSError", "Write failed");
+    }
+    return call(method, params);
+  };
+  const prompts = [];
+  const copy = new FSmove(f.peer, {report() {}, async resolveError({problem}) {
+    assert.equal(f.staged.size, 0);
+    prompts.push(problem);
+    return "skip";
+  }});
+  const result = await copy.run(signal(), unexpectedConflict, {source, destination});
+  assert.equal(result.done.files, 1);
+  assert.equal(result.skipped.files, 2);
+  assert.deepEqual(prompts.map(({operation, target, error}) => [operation, target, error]), [
+    ["destination_metadata", destination + "/bad-listing", "DriveResponseError"],
+    ["write", destination + "/bad-write", "OSError"],
+  ]);
+  assert.deepEqual(result.log.copyErrors, prompts);
+  assert.deepEqual(f.commits, [destination + "/good"]);
+  archivedLog(f, result.log);
+});
+
+test("suspending on an error leaves the file eligible for resume", async () => {
+  const f = fixture();
+  f.file(source + "/retry", "retry");
+  const call = f.peer.call;
+  let fails = true;
+  f.peer.call = (method, params) => {
+    if (fails && method === "stat" && params.path === destination + "/retry") {
+      throw new FsError("OSError", "Destination check failed");
+    }
+    return call(method, params);
+  };
+  const controller = new AbortController();
+  const copy = new FSmove(f.peer, {report() {}, resolveError() { controller.abort(); }});
+  await assert.rejects(copy.run(controller.signal, unexpectedConflict, {source, destination}), {name: "AbortError"});
+  assert.equal(copy.job.next, 0);
+  fails = false;
+  const result = await f.newCopy().run(signal(), unexpectedConflict);
+  assert.equal(result.done.files, 1);
+  assert.deepEqual(result.log.copyErrors, []);
+});
+
+test("a failed checkpoint write stops the job before the file is committed", async () => {
+  const f = fixture();
+  f.file(source + "/data", "data");
+  const write = f.peer.writeFile;
+  f.peer.writeFile = (path, data, options) => {
+    if (path === checkpoint && JSON.parse(decode(data)).files?.[0]?.pending) {
+      throw new FsError("OSError", "Checkpoint storage unavailable");
+    }
+    return write(path, data, options);
+  };
+  const copy = new FSmove(f.peer, {report() {}, resolveError: () => assert.fail("Cannot save the skip")});
+  await assert.rejects(copy.run(signal(), unexpectedConflict, {source, destination}), /Checkpoint storage unavailable/);
+  assert.equal(f.staged.size, 0);
+  assert.deepEqual(f.commits, []);
+});
+
 test("the queue refills past a slow first file and resumes without repeating confirmed files", {timeout: 3000}, async () => {
   const f = fixture();
   const names = ["first", "second", "third", "fourth", "fifth", "sixth"];

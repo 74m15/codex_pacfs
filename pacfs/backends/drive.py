@@ -5,6 +5,7 @@ from time import monotonic
 from urllib.parse import unquote
 
 from ..drive import DriveError
+from ..drive._http import DriveResponseError
 from ..drive._navigation import AmbiguousPathError
 from ..paths import entry_options, segments
 
@@ -65,10 +66,15 @@ class DriveBackend:
         self.root_id = root_id
 
     def _entry(self, item):
+        self._check_identity(item)
         directory = self.client._is_folder(item)
         size = item.get("size")
+        try:
+            size = None if directory or size is None else int(size)
+        except (ValueError, TypeError, OverflowError) as error:
+            raise DriveResponseError("Drive item metadata contains an invalid size") from error
         entry = {"name": _name(item["name"]), "kind": "directory" if directory else "file",
-                 "size": None if directory or size is None else int(size), "version": None}
+                 "size": size, "version": None}
         mime_type = item.get("mimeType")
         if not directory and mime_type and mime_type.startswith("application/vnd.google-apps."):
             entry["mime_type"] = mime_type
@@ -78,6 +84,12 @@ class DriveBackend:
                 entry["revision"] = str(revision)
         return entry
 
+    @staticmethod
+    def _check_identity(item):
+        if (not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]
+                or not isinstance(item.get("id"), str) or not item["id"]):
+            raise DriveResponseError("Drive item metadata is missing its name or ID")
+
     async def _resolve(self, parts, entry_ids=()):
         entry_options(entry_ids, len(parts))
         cache = drive_copy_cache.get()
@@ -86,6 +98,7 @@ class DriveBackend:
             return await self.client.get_metadata(self.root_id)
 
         item = await cache.get((self, None), root) if cache else await root()
+        self._check_identity(item)
         offset = len(parts) - len(entry_ids)
         for index, component in enumerate(parts):
             if not self.client._is_folder(item):
@@ -118,6 +131,7 @@ class DriveBackend:
         async def load():
             children = {}
             async for child in self.client.list_children(parent_id):
+                self._check_identity(child)
                 name = child["name"]
                 key = name.casefold() if self.client.provider == "microsoft" else name
                 children.setdefault(key, []).append(child)

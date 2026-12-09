@@ -5,6 +5,13 @@ import {moveWorker} from "./fsmove-client.mjs";
 const number = new Intl.NumberFormat("it-IT", {maximumFractionDigits: 1});
 const formatBytes = bytes => number.format(bytes / (bytes >= 1e9 ? 1e9 : 1e6)) +
   (bytes >= 1e9 ? " GB" : " MB");
+const operations = {
+  source_metadata: "Lettura dei metadati della sorgente",
+  destination_metadata: "Controllo della destinazione",
+  verify_destination: "Verifica della copia a destinazione",
+  prepare_transfer: "Preparazione del trasferimento",
+  write: "Scrittura del file",
+};
 
 function formatTime(milliseconds) {
   const tenths = Math.floor(milliseconds / 100);
@@ -268,13 +275,23 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
     conflict.hidden = !pending;
     conflict.onclick = null;
     if (!pending) return;
-    const {id, target, overwrite} = pending;
-    conflict.querySelector("p").textContent = "Esiste già " + target + ". Scegli come proseguire." +
-      (overwrite ? "" : " Per questo elemento sono disponibili Salta e Rinomina copia.");
-    conflict.querySelector('[value="overwrite"]').disabled = !overwrite;
-    conflict.querySelector("button").focus();
+    const {id, target, overwrite, problem} = pending;
+    conflict.setAttribute("aria-label", problem ? "Errore durante la copia" : "Conflitto a destinazione");
+    conflict.querySelector("p").textContent = problem
+      ? (operations[problem.operation] ?? "Trasferimento del file") + " · " +
+        problem.source + " → " + problem.target + " · " + problem.message
+      : "Esiste già " + target + ". Scegli come proseguire." +
+        (overwrite ? "" : " Per questo elemento sono disponibili Salta e Rinomina copia.");
+    const skip = conflict.querySelector('[value="skip"]');
+    skip.textContent = problem ? "Salta file" : "Salta";
+    conflict.querySelector('[value="pause"]').hidden = !problem;
+    conflict.querySelector('[value="rename"]').hidden = Boolean(problem);
+    const replace = conflict.querySelector('[value="overwrite"]');
+    replace.hidden = Boolean(problem);
+    replace.disabled = !overwrite;
+    skip.focus();
     conflict.onclick = ({target: button}) => {
-      if (!button.matches("button:not(:disabled)")) return;
+      if (!button.matches("button:not(:disabled):not([hidden])")) return;
       worker.send("choose", {conflict: id, choice: button.value});
       conflict.onclick = null;
     };
@@ -315,7 +332,9 @@ export function moveDashboard(panel, {connect, onActivity, getMounts}) {
           return;
         }
         const errors = result.exportErrors ? " · Errori di esportazione nel log: " + result.exportErrors : "";
-        message("Copia completata · " + result.done.files + " file e " + result.done.dirs + " cartelle" + errors + ".");
+        const skipped = result.copyErrors ? " · File saltati per errore: " + result.copyErrors : "";
+        message("Copia completata · " + result.done.files + " file e " + result.done.dirs + " cartelle" +
+          errors + skipped + ".");
       } catch (error) {
         if (lastCopy && job?.phase === "copy") report({...lastCopy, job, current: "Copia sospesa"});
         if (!failed) message(error.message, true);

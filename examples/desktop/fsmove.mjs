@@ -22,6 +22,23 @@ const officeName = (name, format) => !format || name.toLowerCase().endsWith(form
   ? name : name + format.extension;
 
 class ExportReadError extends Error {}
+class CopyCheckpointError extends Error {}
+
+class CopyFileError extends Error {
+  constructor(error, {source, target}, operation) {
+    super(source + " → " + target + " · " + error.message, {cause: error});
+    this.problem = {source, target, operation: error.copyOperation ?? operation,
+      error: error.name, message: error.message};
+  }
+}
+
+async function fileOperation(location, operation, run) {
+  try { return await run(); }
+  catch (error) {
+    if (error instanceof CopyCheckpointError || error instanceof CopyFileError) throw error;
+    throw new CopyFileError(error, location, operation);
+  }
+}
 
 export function within(path, root) {
   return path === root || path.startsWith(root === "/" ? "/" : root + "/");
@@ -307,6 +324,7 @@ function validateJob(job) {
       ![job.total, job.done, job.skipped].every(validCounts) ||
       (job.convertGoogleApps !== undefined && typeof job.convertGoogleApps !== "boolean") ||
       (job.exportErrors !== undefined && !Array.isArray(job.exportErrors)) ||
+      (job.copyErrors !== undefined && !Array.isArray(job.copyErrors)) ||
       (job.scanParts != null && (!Number.isSafeInteger(job.scanParts) || job.scanParts < 0)) ||
       (job.timing != null && ![job.timing.scan, job.timing.copy, job.timing.uncertain ?? 0]
         .every(value => Number.isFinite(value) && value >= 0))) {
@@ -385,7 +403,7 @@ function validateInventory(items, job) {
 
 export class FSmove {
   constructor(peer, {report, canOverwrite = () => false, checkMounts = () => {}, isOneDrive = () => false,
-    clock = new MoveClock(), direct = false}) {
+    clock = new MoveClock(), direct = false, resolveError} = {}) {
     this.peer = peer;
     this.report = report;
     this.canOverwrite = canOverwrite;
@@ -395,6 +413,7 @@ export class FSmove {
     this.clock = clock;
     this.running = false;
     this.direct = direct;
+    this.resolveError = resolveError;
     this.metadata = direct ? {call: (method, params) => peer.call("copy_" + method, params)} : peer;
     this.fileUpdates = Promise.resolve();
   }
@@ -416,7 +435,10 @@ export class FSmove {
 
   async save(job) {
     const state = {...job, convertGoogleApps: job.convertGoogleApps !== false, timing: this.elapsed()};
-    await this.peer.writeFile(checkpoint, encoder.encode(JSON.stringify(state)));
+    try { await this.peer.writeFile(checkpoint, encoder.encode(JSON.stringify(state))); }
+    catch (error) {
+      throw new CopyCheckpointError("Impossibile salvare il checkpoint · " + error.message, {cause: error});
+    }
     this.job = state;
   }
 
@@ -452,7 +474,7 @@ export class FSmove {
     return {id: job.id, source: job.source, destination: job.destination,
       outcome: job.outcome ?? "incompleta", convertGoogleApps: job.convertGoogleApps !== false,
       totals: job.total, copied: job.done, skipped: job.skipped, timing: this.elapsed(),
-      exportErrors: job.exportErrors ?? []};
+      exportErrors: job.exportErrors ?? [], copyErrors: job.copyErrors ?? []};
   }
 
   async discard(outcome = "interrotta") {
@@ -537,6 +559,7 @@ export class FSmove {
       signal.throwIfAborted();
       try { await this.peer.call("finish_write", {transfer_id, size}); }
       catch (error) {
+        error.copyOperation ??= "write";
         error.destinationConflict = ["FileExistsError", "IsADirectoryError", "ConflictError"].includes(error.name);
         throw error;
       }
@@ -557,7 +580,9 @@ export class FSmove {
         const status = await peer.call("copy_poll", {transfer_id});
         progress(status.bytes, status.uploaded ?? (status.state === "done" ? status.bytes : 0));
         if (status.state === "failed") {
-          throw new FsError(status.error.kind, status.error.message);
+          const error = new FsError(status.error.kind, status.error.message);
+          error.copyOperation = status.error.operation;
+          throw error;
         }
         if (status.state === expected) return status;
       }
@@ -577,6 +602,7 @@ export class FSmove {
         await peer.call("copy_commit", {transfer_id});
         await wait("done", false);
       } catch (error) {
+        error.copyOperation ??= "write";
         error.destinationConflict = ["FileExistsError", "IsADirectoryError", "ConflictError"].includes(error.name);
         throw error;
       }
@@ -594,7 +620,7 @@ export class FSmove {
       files[index] = {...files[index], ...update};
       if (!completion) return this.save({...job, files});
 
-      const {item, size, skip, exportError} = completion;
+      const {item, size, skip, exportError, copyError} = completion;
       const counts = emptyCounts();
       countItem(counts, item);
       const total = {...job.total};
@@ -612,7 +638,8 @@ export class FSmove {
         redirects: job.redirects.filter(item => item.end > next),
         done: skip ? job.done : addCounts(job.done, counts),
         skipped: skip ? addCounts(job.skipped, counts) : job.skipped,
-        exportErrors: exportError ? [...(job.exportErrors ?? []), exportError] : job.exportErrors});
+        exportErrors: exportError ? [...(job.exportErrors ?? []), exportError] : job.exportErrors,
+        copyErrors: copyError ? [...(job.copyErrors ?? []), copyError] : job.copyErrors});
     });
     this.fileUpdates = write.catch(() => {});
     return write;
@@ -630,12 +657,13 @@ export class FSmove {
     if (!directory) {
       if (job.convertGoogleApps === false && isGoogleApp(item.mimeType)) return {source, skip: true};
       // Stat also supplies MIME metadata missing from inventories saved by older versions.
-      before = await this.metadata.call("stat", {path: source, entry_ids: item.entryIds});
+      before = await fileOperation({source, target}, "source_metadata",
+        () => this.metadata.call("stat", {path: source, entry_ids: item.entryIds}));
       mime = before.mime_type;
       if (before.kind !== "file" || (item.version != null && before.version !== item.version) ||
           (item.revision != null && before.revision !== item.revision) ||
           (item.size != null && before.size !== item.size) || (item.mimeType != null && item.mimeType !== mime)) {
-        throw new Error("La sorgente è cambiata: " + source);
+        throw new CopyFileError(new FsError("ConflictError", "La sorgente è cambiata"), {source, target}, "source_metadata");
       }
       if (isGoogleApp(mime)) {
         if (job.convertGoogleApps === false) return {source, skip: true};
@@ -647,7 +675,8 @@ export class FSmove {
     }
     target = this.compatibleTarget(target, directory);
     const normalized = target !== originalTarget;
-    let existing = await statIfPresent(this.metadata, target);
+    const destinationCheck = run => fileOperation({source, target}, "destination_metadata", run);
+    let existing = await destinationCheck(() => statIfPresent(this.metadata, target));
     signal.throwIfAborted();
     const claimed = reserved(target);
     let renamed = false;
@@ -662,7 +691,8 @@ export class FSmove {
       this.clock.start("copy");
       if (decision === "skip") return {source, skip: true};
       if (decision === "rename") {
-        target = checkTarget(await availablePath(this.metadata, target, directory, signal, reserved), job);
+        target = checkTarget(await destinationCheck(
+          () => availablePath(this.metadata, target, directory, signal, reserved)), job);
         if (directory) await this.save({...this.job, target});
         else await this.updateFile(index, {target});
         existing = null;
@@ -705,15 +735,16 @@ export class FSmove {
         await this.updateFile(index, {}, {item, skip: true, exportError: {source, target, mime,
           format: format.mime, error: error.cause?.name ?? error.name, message: error.message}});
       } else if (!signal.aborted && (error.destinationConflict || error.name === "FileExistsError") &&
-          await statIfPresent(this.peer, target)) {
+          await fileOperation(plan, "verify_destination", () => statIfPresent(this.peer, target))) {
         const pending = this.job.files?.[index]?.pending;
-        if (pending && await matchesPending(this.peer, pending, signal)) {
+        if (pending && await fileOperation(plan, "verify_destination", () => matchesPending(this.peer, pending, signal))) {
           await this.updateFile(index, {}, {item, size: pending.size});
         } else {
           await this.updateFile(index, {pending: null});
           return "retry";
         }
-      } else throw new Error(source + " → " + target + " · " + error.message, {cause: error});
+      } else if (error instanceof CopyCheckpointError) throw error;
+      else throw new CopyFileError(error, plan, "transfer");
     }
   }
 
@@ -724,10 +755,16 @@ export class FSmove {
     const reserved = path => targets.has(key(path));
     const tasks = () => [...running.values()].map(plan => plan.task);
     const replan = Symbol();
+    const failedFiles = [];
     let failure;
     let retry = false;
+    const interrupted = () => failure || retry || failedFiles.length > 0;
+    function recordFailure(error, index) {
+      if (error instanceof CopyFileError) failedFiles.push({error, index});
+      else if (error !== replan) failure ??= error;
+    }
     const waitForSlot = async () => {
-      while (!failure && !retry) {
+      while (!interrupted()) {
         signal.throwIfAborted();
         const limit = this.direct ? await this.peer.call("copy_limit") : 1;
         if (running.size < limit) return;
@@ -750,9 +787,9 @@ export class FSmove {
         waitingCheckpoint, fraction, oneDriveRate: this.oneDriveRate()});
     };
 
+    let index = this.job.next;
     try {
-      let index = this.job.next;
-      while (!failure && !retry && items[index]?.kind === "file") {
+      while (!interrupted() && items[index]?.kind === "file") {
         signal.throwIfAborted();
         if (index < this.job.next || this.job.completed?.some(([start, end]) => index >= start && index < end)) {
           index++;
@@ -762,8 +799,9 @@ export class FSmove {
         const file = this.job.files?.[index];
         if (file?.pending) {
           const {pending} = file;
+          const location = {source: under(this.job.source, item.sourceRelative ?? item.relative), target: pending.target};
           if (pending.target === this.compatibleTarget(pending.target, false) &&
-              await matchesPending(this.peer, pending, signal)) {
+              await fileOperation(location, "verify_destination", () => matchesPending(this.peer, pending, signal))) {
             await this.updateFile(index++, {}, {item, size: pending.size});
             continue;
           }
@@ -771,9 +809,9 @@ export class FSmove {
         }
         const plan = await this.planItem(item, index, signal, resolveConflict, reserved, async () => {
           await Promise.all(tasks());
-          if (failure || retry) throw replan;
+          if (interrupted()) throw replan;
         });
-        if (failure || retry) break;
+        if (interrupted()) break;
         signal.throwIfAborted();
         if (plan.skip) {
           await this.updateFile(index++, {}, {...plan, item});
@@ -782,7 +820,7 @@ export class FSmove {
         }
         await waitForSlot();
         signal.throwIfAborted();
-        if (failure || retry) break;
+        if (interrupted()) break;
         Object.assign(plan, {index, item, prepared: 0, uploaded: 0});
         const targetKey = key(plan.target);
         targets.add(targetKey);
@@ -791,7 +829,7 @@ export class FSmove {
         plan.task = this.transferItem(plan, signal, report).then(result => {
           if (result === "retry") retry = true;
         }).catch(error => {
-          failure ??= error;
+          recordFailure(error, plan.index);
         }).finally(() => {
           targets.delete(targetKey);
           running.delete(plan.index);
@@ -800,12 +838,24 @@ export class FSmove {
         index++;
       }
     } catch (error) {
-      if (error !== replan) failure ??= error;
+      recordFailure(error, index);
     } finally {
       await Promise.all(tasks());
     }
     signal.throwIfAborted();
     if (failure) throw failure;
+    // Let in-flight writes settle before asking the user about a failed file.
+    for (const {error, index} of failedFiles.sort((a, b) => a.index - b.index)) {
+      if (!this.resolveError) throw error;
+      report(error.problem.source);
+      this.clock.stop();
+      const decision = await this.resolveError({problem: error.problem}, signal);
+      signal.throwIfAborted();
+      if (decision !== "skip") throw error;
+      this.clock.start("copy");
+      await this.updateFile(index, {}, {item: items[index], skip: true, copyError: error.problem});
+      report(error.problem.source);
+    }
   }
 
   oneDriveRate() {
@@ -866,14 +916,9 @@ export class FSmove {
     }
     if (this.job.pending) {
       signal.throwIfAborted();
-      const {pending} = this.job;
-      report({phase: "copy", job: this.job, entries: items.length, current: pending.target});
-      if (items[this.job.next]?.kind !== "file") throw new Error("Trasferimento salvato senza file nell’inventario.");
-      if (pending.target === this.compatibleTarget(pending.target, false) && await matchesPending(peer, pending, signal)) {
-        await this.advance(items, this.job.next + 1, {size: pending.size});
-      } else {
-        await this.save({...this.job, pending: null});
-      }
+      const {pending, next, files} = this.job;
+      if (items[next]?.kind !== "file") throw new Error("Trasferimento salvato senza file nell’inventario.");
+      await this.save({...this.job, pending: null, files: {...files, [next]: {...files?.[next], pending}}});
     }
 
     while (this.job.next < items.length) {

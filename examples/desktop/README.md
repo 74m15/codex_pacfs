@@ -285,6 +285,13 @@ richiesto e il motivo disponibile. Usa **Scarica log della copia** per
 ottenere il JSON del lavoro corrente. FSmove conserva un log separato
 per ogni copia conclusa o interrotta sotto `/documenti/FSmove`.
 
+Se un errore impedisce di copiare un file, FSmove mostra i percorsi
+e l'operazione fallita. **Salta file** registra il problema in
+`copyErrors` nel log della copia e prosegue con gli altri elementi.
+**Sospendi copia** conserva il file tra quelli da elaborare, così
+puoi riprovare al riavvio. I problemi di inventario o di salvataggio
+del checkpoint sospendono la copia.
+
 Quando una cartella esiste già a destinazione, FSmove ne riusa il
 contenuto come destinazione per i suoi figli. Per gli altri conflitti
 puoi scegliere **Salta**, **Rinomina copia** o **Sovrascrivi**. La

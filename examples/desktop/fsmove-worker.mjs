@@ -63,7 +63,13 @@ function resolveConflict(info, signal) {
       finish();
       reject(signal.reason);
     }
+    const choices = info.problem ? ["skip", "pause"] : ["skip", "rename", "overwrite"];
     conflict = {id, choose(choice) {
+      if (!choices.includes(choice)) return;
+      if (choice === "pause") {
+        controller.abort();
+        return;
+      }
       finish();
       resolve(choice);
     }};
@@ -91,7 +97,7 @@ async function run(paths, configuredMounts) {
     reportTiming();
     const result = await task;
     lastLog = result.log;
-    return {done: result.done, exportErrors: lastLog.exportErrors.length};
+    return {done: result.done, exportErrors: lastLog.exportErrors.length, copyErrors: lastLog.copyErrors.length};
   } catch (error) {
     if (error === signal.reason) return {paused: true};
     throw error;
@@ -107,7 +113,7 @@ self.onmessage = async ({data}) => {
   try {
     switch (method) {
       case "init":
-        copy = new FSmove(new Peer(data.port), {report, checkMounts, direct: true,
+        copy = new FSmove(new Peer(data.port), {report, checkMounts, direct: true, resolveError: resolveConflict,
           isOneDrive: path => mountAt(path)?.type === "microsoft",
           canOverwrite: path => ["local", "indexeddb", "private"].includes(mountAt(path)?.type)});
         await copy.load();
@@ -119,7 +125,7 @@ self.onmessage = async ({data}) => {
         controller?.abort();
         return;
       case "choose":
-        if (conflict?.id === data.conflict && ["skip", "rename", "overwrite"].includes(data.choice)) {
+        if (conflict?.id === data.conflict) {
           conflict.choose(data.choice);
         }
         return;
